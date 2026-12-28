@@ -4,7 +4,13 @@
 //! and general embroidery practice.
 
 pub mod applique;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod catalog;
 pub mod colour_plan;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod compare;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod emb;
 pub mod cut;
 pub mod design;
 pub mod texture;

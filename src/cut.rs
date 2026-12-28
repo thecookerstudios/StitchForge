@@ -93,7 +93,11 @@ pub fn knife_rings(rings: &[Ring], rule: FillRule, a: Pt, b: Pt) -> Option<(Vec<
     let strip = vec![a0.add(n), b0.add(n), b0.sub(n), a0.sub(n)];
     let before = split_islands(rings, rule).len();
     let cut = vector::boolean(&[(rings.to_vec(), rule), (vec![strip], FillRule::NonZero)], BoolOp::Subtract);
-    let islands = split_islands(&cut, FillRule::EvenOdd);
+    // crumbs the kerf leaves where the line grazes an edge are not pieces
+    let islands: Vec<Vec<Ring>> = split_islands(&cut, FillRule::EvenOdd)
+        .into_iter()
+        .filter(|isl| isl.iter().map(|r| crate::geom::signed_area(r).abs()).fold(0.0, f64::max) >= 0.3)
+        .collect();
     if islands.len() <= before {
         return None;
     }

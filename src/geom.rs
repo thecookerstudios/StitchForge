@@ -127,7 +127,7 @@ impl Seg {
     }
 }
 
-fn point_in_ring(r: &Ring, p: Pt) -> bool {
+pub fn point_in_ring(r: &Ring, p: Pt) -> bool {
     let mut inside = false;
     let n = r.len();
     for i in 0..n {
@@ -139,7 +139,7 @@ fn point_in_ring(r: &Ring, p: Pt) -> bool {
     inside
 }
 
-fn signed_area(r: &Ring) -> f64 {
+pub fn signed_area(r: &Ring) -> f64 {
     (0..r.len())
         .map(|i| {
             let (a, b) = (r[i], r[(i + 1) % r.len()]);
@@ -206,14 +206,29 @@ pub fn split_islands(rings: &[Ring], rule: FillRule) -> Vec<Vec<Ring>> {
             if i == j || is_hole[j] || !bbs[i].overlaps(&bbs[j], 0.0) {
                 continue;
             }
-            let touch = rings[i]
-                .iter()
-                .step_by(4)
-                .any(|&p| point_in_ring(&rings[j], p))
-                || rings[j]
-                    .iter()
-                    .step_by(4)
-                    .any(|&p| point_in_ring(&rings[i], p));
+            // Overlapping outlines join. One sitting wholly inside another
+            // joins only when nothing lies between them; one inside a hole
+            // of the other (a dot in a white gap) is its own island.
+            let inside = |a: usize, b: usize| -> (bool, bool) {
+                let (mut any, mut all) = (false, true);
+                for &p in rings[a].iter().step_by(4) {
+                    if point_in_ring(&rings[b], p) {
+                        any = true;
+                    } else {
+                        all = false;
+                    }
+                }
+                (any, all)
+            };
+            let (i_any, i_all) = inside(i, j);
+            let (j_any, j_all) = inside(j, i);
+            let touch = if i_all && !j_any {
+                parent[i] == Some(j)
+            } else if j_all && !i_any {
+                parent[j] == Some(i)
+            } else {
+                i_any || j_any
+            };
             if touch {
                 let (a, b) = (find(&mut group, i), find(&mut group, j));
                 group[a] = b;
@@ -1181,6 +1196,24 @@ mod fit_tests {
         let sq = vec![Pt::new(0.0, 0.0), Pt::new(10.0, 0.0), Pt::new(10.0, 10.0), Pt::new(0.0, 10.0)];
         let v = fit_path(&sq, true, 0.05);
         assert_eq!(v.nodes.len(), 4, "{:?}", v.nodes.iter().map(|n| n.p).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_shape_inside_a_hole_is_its_own_island() {
+        let sq = |x0: f64, y0: f64, w: f64, ccw: bool| -> Ring {
+            let mut r = vec![Pt::new(x0, y0), Pt::new(x0 + w, y0), Pt::new(x0 + w, y0 + w), Pt::new(x0, y0 + w)];
+            if !ccw {
+                r.reverse();
+            }
+            r
+        };
+        // big square, a hole in it, a dot in the hole, and a bump that
+        // overlaps the big square's edge
+        let rings = vec![sq(0.0, 0.0, 30.0, true), sq(5.0, 5.0, 20.0, false), sq(12.0, 12.0, 4.0, true), sq(27.0, 10.0, 6.0, true)];
+        let isl = split_islands(&rings, FillRule::EvenOdd);
+        assert_eq!(isl.len(), 2, "{isl:?}");
+        assert!(isl.iter().any(|g| g.len() == 1 && (BBox::of(g.iter().flatten()).width() - 4.0).abs() < 1e-9));
+        assert!(isl.iter().any(|g| g.len() == 3));
     }
 
     #[test]

@@ -253,7 +253,7 @@ pub fn build_with(
     opts: BuildOptions,
 ) -> Result<Design, String> {
     let mut warnings = art.warnings.clone();
-    let mut objs = plan(art, chart, profile, &mut warnings);
+    let mut objs = plan(art, chart, profile, recipe.weight, &mut warnings);
     // every object knows its thread weight (the design's unless the layer says)
     for o in objs.iter_mut() {
         o.opts.weight = Some(o.opts.weight.unwrap_or(recipe.weight));
@@ -312,6 +312,7 @@ pub fn build_with(
     // thinnest satin stroke per layer, for one weight warning per layer
     let mut thin: std::collections::BTreeMap<usize, (String, ThreadWeight, f64)> =
         Default::default();
+    let mut auto_run_noted: std::collections::HashSet<usize> = Default::default();
 
     for (seq, &oi) in order.iter().enumerate() {
         let o = &objs[oi];
@@ -502,6 +503,14 @@ pub fn build_with(
             },
             underlay_stitches: under_n,
         });
+        if o.auto_run && auto_run_noted.insert(o.layer) {
+            warnings.push(format!(
+                "{}: thinner than {} thread can satin ({:.1} mm), so it sews as a running stitch down the middle; set it to Satin to force a column",
+                piece_name(&o.label),
+                wt.label(),
+                wt.min_column()
+            ));
+        }
         if o.kind == StitchType::Satin {
             let narrow = match &o.shape {
                 crate::import::ShapeKind::Area { rings, rule } => {
@@ -975,6 +984,30 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn too_thin_areas_sew_as_runs_unless_forced() {
+        use crate::import::StitchChoice;
+        let strip = |w: f64, stitch: StitchChoice| {
+            let mut s = square(0.0, [10, 10, 10], 0, None);
+            s.kind = ShapeKind::Area {
+                rings: vec![vec![Pt::new(0.0, 0.0), Pt::new(30.0, 0.0), Pt::new(30.0, w), Pt::new(0.0, w)]],
+                rule: FillRule::NonZero,
+            };
+            s.opts.stitch = stitch;
+            s
+        };
+        let chart = crate::thread::generic_chart();
+        let r = crate::settings::recipe("pique").unwrap();
+        let kind = |w: f64, c: StitchChoice| {
+            let art = Artwork { fixed: Default::default(), shapes: vec![strip(w, c)], warnings: vec![] };
+            build("t", &art, &chart, &r, Profile::Flat).unwrap().objects[0].stitch_type
+        };
+        assert!(kind(0.4, StitchChoice::Auto).starts_with("Run"));
+        assert!(kind(0.7, StitchChoice::Auto).starts_with("Triple run"));
+        assert!(kind(0.7, StitchChoice::Satin).contains("atin"));
+        assert!(kind(2.0, StitchChoice::Auto).contains("atin"));
     }
 
     #[test]

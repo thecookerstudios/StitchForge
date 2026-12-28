@@ -1639,13 +1639,35 @@ pub fn trace(src: &Raster, o: &TraceOptions) -> Result<Trace, String> {
                     }
                 }
             }
+            // only small holes (an eye, a letter counter's speck): filling a
+            // big one would sew this colour under a whole area of another
+            // and swallow the separate pieces sitting inside it
+            // (a narrow band, like a ring sewn on top, still runs under)
+            let px_mm2 = mm_per_px * mm_per_px;
+            let own_mm2 = mask.iter().filter(|m| **m).count() as f64 * px_mm2;
+            let max_hole_mm2 = (own_mm2 * 0.03).clamp(12.0, 40.0);
+            let mut hole_edge: std::collections::HashMap<u32, usize> = Default::default();
             for i in 0..n {
-                if !mask[i] {
-                    if let Some((all, cov)) = hole_px.get(&comp[i]) {
-                        if *cov * 100 >= *all * 85 {
-                            mask[i] = true;
-                        }
-                    }
+                if !mask[i] && hole_px.contains_key(&comp[i]) {
+                    let (x, y) = (i % w, i / w);
+                    let e = (x > 0 && mask[i - 1]) as usize
+                        + (x + 1 < w && mask[i + 1]) as usize
+                        + (y > 0 && mask[i - w]) as usize
+                        + (y + 1 < h && mask[i + w]) as usize;
+                    *hole_edge.entry(comp[i]).or_insert(0) += e;
+                }
+            }
+            let fill_hole: std::collections::HashMap<u32, bool> = hole_px
+                .iter()
+                .map(|(c, (all, cov))| {
+                    let area = *all as f64 * px_mm2;
+                    let thick = 2.0 * *all as f64 / hole_edge.get(c).copied().unwrap_or(1).max(1) as f64 * mm_per_px;
+                    (*c, *cov * 100 >= *all * 85 && (area <= max_hole_mm2 || thick < 3.0))
+                })
+                .collect();
+            for i in 0..n {
+                if !mask[i] && fill_hole.get(&comp[i]).copied().unwrap_or(false) {
+                    mask[i] = true;
                 }
             }
             // and reach a little way under neighbouring colours on top
@@ -1971,6 +1993,10 @@ impl Trace {
                 // from the solid shapes they touch (fill)
                 let rings: Vec<crate::geom::Ring> = l.paths.iter().map(|v| v.flatten()).filter(|r| r.len() >= 3).collect();
                 let (bands, solids) = crate::vector::split_bands(&rings, crate::geom::FillRule::EvenOdd, self.split_bands_mm);
+                // the split leaves hairline slivers where band and solid
+                // meet: they would only sew as stray one-stitch pieces
+                let real = |v: Vec<crate::geom::Ring>| -> Vec<crate::geom::Ring> { v.into_iter().filter(|r| crate::geom::signed_area(r).abs() >= 0.3).collect() };
+                let (bands, solids) = (real(bands), real(solids));
                 if !bands.is_empty() && !solids.is_empty() {
                     path(&mut s, &format!("{} bands", l.name), l.rgb, &rings_d(&bands));
                     path(&mut s, &format!("{} solid", l.name), l.rgb, &rings_d(&solids));

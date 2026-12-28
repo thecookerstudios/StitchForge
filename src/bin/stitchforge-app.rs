@@ -27,6 +27,9 @@ use stitchforge::{export, sampler, thread};
 
 #[path = "../app_ui/theme.rs"]
 mod theme;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../app_ui/library.rs"]
+mod library;
 use theme::ThemeKind;
 use eframe::egui::CornerRadius;
 
@@ -505,6 +508,8 @@ struct App {
     drop_info: Option<(usize, Vec<Slot>)>,
     /// How each name fits the width limit (by run position).
     drop_fit: Vec<(usize, drops_mod::FitInfo)>,
+    /// Show every name of the drop on top of each other (to check centring).
+    drop_overlay: bool,
     quiet_regen: bool,
 
     // editing a design object's stitches or shape on the canvas
@@ -515,6 +520,17 @@ struct App {
     /// A part (one stitch object) picked in the layers list: (layer id,
     /// object sequence). Highlighted on the canvas.
     focus_part: Option<(u64, usize)>,
+    /// Layer (and part) under the pointer in the layers list: outlined on the canvas.
+    hover_obj: Option<(u64, Option<usize>)>,
+    /// Pieces picked inside the selected layer (piece numbers from 0, as
+    /// sewn): the task bar's type, grouping and cutting work on these.
+    sel_pieces: Vec<usize>,
+    pieces_layer: u64,
+    last_focus: Option<(u64, usize)>,
+    /// Thread detail in the 3D view.
+    detail: Detail,
+    /// Scroll the layers list to the picked part next frame.
+    scroll_to_part: bool,
     style: DrawStyle,
     pen: Vec<Node>,
     pen_dragging: bool,
@@ -564,6 +580,8 @@ struct App {
     show_about: bool,
     /// Pointer position on the canvas, in mm.
     cursor_mm: Option<Pt>,
+    #[cfg(not(target_arch = "wasm32"))]
+    library: library::LibraryUi,
 }
 
 use stitchforge::import::font_options;
@@ -643,12 +661,19 @@ impl App {
             drop_view: 0,
             drop_sel: 0,
             drop_info: None,
+            drop_overlay: false,
             drop_fit: Vec::new(),
             quiet_regen: false,
             edit: Edit::None,
             tool: Tool::Select,
             multi: Default::default(),
             focus_part: None,
+            hover_obj: None,
+            sel_pieces: Vec::new(),
+            pieces_layer: 0,
+            last_focus: None,
+            detail: Detail::from_key(&prefs.detail),
+            scroll_to_part: false,
             style: DrawStyle {
                 fill_on: true,
                 fill: [28, 43, 74],
@@ -696,6 +721,8 @@ impl App {
             show_keys: false,
             show_about: false,
             cursor_mm: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            library: library::LibraryUi::new(if prefs.library.is_empty() { None } else { Some(PathBuf::from(&prefs.library)) }),
         }
         .with_libraries(&prefs.libs)
         .with_launch_args()
@@ -728,6 +755,14 @@ impl App {
                     }
                     i += 1;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                "--library" => {
+                    if let Some(p) = args.get(i + 1) {
+                        self.library = library::LibraryUi::new(Some(PathBuf::from(p)));
+                        self.library.open = true;
+                    }
+                    i += 1;
+                }
                 "--dock" => {
                     self.dock = match args.get(i + 1).map(|s| s.as_str()) {
                         Some("layers") => Dock::Layers,
@@ -744,6 +779,12 @@ impl App {
                     i += 1;
                 }
                 "--flat-view" => self.view = View::Flat,
+                "--detail" => {
+                    if let Some(k) = args.get(i + 1) {
+                        self.detail = Detail::from_key(k);
+                    }
+                    i += 1;
+                }
                 "--sample" => self.open_svg_data(SAMPLE_SVG, "sample-logo", false),
                 "--select" => {
                     if let Some(n) = num(i + 1) {
@@ -828,6 +869,30 @@ impl App {
                     if let Some(p) = args.get(i + 1) {
                         self.set_tab(Tab::Drops);
                         self.load_names_path(PathBuf::from(p));
+                    }
+                    i += 1;
+                }
+                "--drops-group" => {
+                    if let Some(n) = num(i + 1) {
+                        self.drops.group_column = Some(n as usize);
+                    }
+                    i += 1;
+                }
+                "--drops-max" => {
+                    if let Some(n) = num(i + 1) {
+                        self.drops.max_width_mm = Some(n * 25.4);
+                    }
+                    i += 1;
+                }
+                "--drops-separate" => self.drops.fit = drops_mod::Fit::Separate,
+                "--drops-overlay" => self.drop_overlay = true,
+                "--run-heads" => {
+                    if let Some(kv) = args.get(i + 1) {
+                        for p in kv.split(',') {
+                            if let Some((k, v)) = p.split_once('=') {
+                                self.drops.run_heads.insert(k.into(), v.trim().parse().unwrap_or(6));
+                            }
+                        }
                     }
                     i += 1;
                 }
@@ -1564,7 +1629,14 @@ impl App {
                 }
                 let n = self.layers.len() - if dlg.add { before } else { 0 };
                 self.file_notes = t.notes.iter().chain(dlg.notes.iter()).cloned().collect();
-                self.status = format!("Traced {} into {n} color layers — check them, then adjust stitches as usual", dlg.name);
+                // lay out the pieces as vector art first, stitches after
+                if !dlg.add {
+                    self.view = View::Vector;
+                }
+                self.status = format!(
+                    "Traced {} into {n} color layers. Lay them out first: click a layer twice to pick a piece, Knife (K) to cut, New layer to group; then switch to Stitches 3D",
+                    dlg.name
+                );
             }
             return;
         }
@@ -1785,6 +1857,13 @@ impl App {
         self.layers_rev += 1;
         if self.tab == Tab::Drops && self.machine.is_none() {
             self.drop_info = None;
+            {
+                let mut d = std::mem::take(&mut self.drops);
+                let layers = std::mem::take(&mut self.layers);
+                d.measure(&layers, self.fonts_db());
+                self.layers = layers;
+                self.drops = d;
+            }
             let n = self.drops.drop_count();
             if n == 0 || self.drops.problem(&self.layers).is_some() {
                 self.design = None;
@@ -2543,7 +2622,9 @@ impl App {
 
     /// Ask to save first if there are unsaved changes.
     fn guard(&mut self, p: Pending, ctx: &egui::Context) {
-        if self.modified {
+        // an empty canvas has nothing to lose
+        let empty = self.layers.is_empty() && self.machine.is_none();
+        if self.modified && !empty {
             self.confirm = Some(p);
         } else {
             self.run_pending(p, ctx);
@@ -2781,6 +2862,368 @@ impl App {
 
     // ---------- layers panel ----------
 
+    /// Keep the picked pieces in step with the selection and with a part
+    /// picked in the layers list.
+    fn sync_pieces(&mut self) {
+        if self.focus_part != self.last_focus {
+            self.last_focus = self.focus_part;
+            match self.focus_part {
+                Some((lid, seq)) => {
+                    let li = self.layers.iter().position(|l| l.id == lid);
+                    let idx = li.and_then(|li| {
+                        let d = self.design.as_ref()?;
+                        let o = d.objects.iter().find(|o| o.layer == li && o.sequence == seq)?;
+                        Some(piece_number(&o.label))
+                    });
+                    if let Some(i) = idx {
+                        self.sel_pieces = vec![i];
+                        self.pieces_layer = lid;
+                    }
+                }
+                None => self.sel_pieces.clear(),
+            }
+        }
+        if self.selected != Some(self.pieces_layer) || self.multi.len() > 1 {
+            self.sel_pieces.clear();
+        }
+    }
+
+    /// Pick pieces (piece numbers) of the selected layer.
+    fn pick_pieces(&mut self, lid: u64, pieces: Vec<usize>) {
+        self.selected = Some(lid);
+        self.multi = [lid].into_iter().collect();
+        self.pieces_layer = lid;
+        let li = self.layers.iter().position(|l| l.id == lid);
+        self.focus_part = match (&pieces[..], li) {
+            ([one], Some(li)) => self.piece_seq(li, *one).map(|s| (lid, s)),
+            _ => None,
+        };
+        self.last_focus = self.focus_part;
+        self.sel_pieces = pieces;
+        if !self.sel_pieces.is_empty() {
+            self.expanded.insert(lid);
+            self.scroll_to_part = true;
+        }
+    }
+
+    /// The pieces of a layer in design mm, numbered as they are sewn.
+    fn layer_pieces(&self, li: usize) -> Vec<LayerPiece> {
+        let mut out = Vec::new();
+        for (si, s) in self.layers[li].baked().into_iter().enumerate() {
+            match &s.kind {
+                ShapeKind::Area { rings, rule } => {
+                    for isl in stitchforge::geom::split_islands(rings, *rule) {
+                        out.push(LayerPiece { shape: si, rings: isl, rule: *rule, line: false });
+                    }
+                }
+                ShapeKind::Line { paths, width } => {
+                    let _ = width;
+                    out.push(LayerPiece { shape: si, rings: paths.clone(), rule: FillRule::NonZero, line: true });
+                }
+            }
+        }
+        out
+    }
+
+    /// Which piece of layer `li` is under `p` (design mm).
+    fn piece_at_geo(&self, li: usize, p: Pt, tol: f64) -> Option<usize> {
+        let pieces = self.layer_pieces(li);
+        // inside an area piece (holes excluded); smallest wins when nested
+        let mut best: Option<(f64, usize)> = None;
+        for (i, pc) in pieces.iter().enumerate() {
+            if pc.line {
+                continue;
+            }
+            let inside = pc.rings.iter().filter(|r| r.len() > 2 && stitchforge::geom::point_in_ring(r, p)).count() % 2 == 1;
+            if inside {
+                let b = stitchforge::geom::BBox::of(pc.rings.iter().flatten());
+                let a = b.width() * b.height();
+                if best.is_none_or(|(b, _)| a < b) {
+                    best = Some((a, i));
+                }
+            }
+        }
+        if let Some((_, i)) = best {
+            return Some(i);
+        }
+        // else the nearest outline or line within reach
+        let seg = |a: Pt, b: Pt| -> f64 {
+            let ab = b.sub(a);
+            let l2 = ab.x * ab.x + ab.y * ab.y;
+            let t = if l2 < 1e-12 { 0.0 } else { (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / l2).clamp(0.0, 1.0) };
+            p.dist(Pt::new(a.x + ab.x * t, a.y + ab.y * t))
+        };
+        let mut near: Option<(f64, usize)> = None;
+        for (i, pc) in pieces.iter().enumerate() {
+            for r in &pc.rings {
+                let mut d = f64::MAX;
+                for w in r.windows(2) {
+                    d = d.min(seg(w[0], w[1]));
+                }
+                if !pc.line && r.len() > 2 {
+                    d = d.min(seg(r[r.len() - 1], r[0]));
+                }
+                if d <= tol && near.is_none_or(|(b, _)| d < b) {
+                    near = Some((d, i));
+                }
+            }
+        }
+        near.map(|(_, i)| i)
+    }
+
+    /// The sewn object of piece `idx` of layer `li`, if it has one now.
+    fn piece_seq(&self, li: usize, idx: usize) -> Option<usize> {
+        let d = self.design.as_ref()?;
+        d.objects
+            .iter()
+            .filter(|o| o.layer == li)
+            .find(|o| piece_number(&o.label) == idx)
+            .map(|o| o.sequence)
+    }
+
+    /// Set the stitch type of the picked pieces (their own setting), or of
+    /// the whole layer when none are picked.
+    fn set_piece_stitch(&mut self, li: usize, c: StitchChoice) {
+        let pieces = self.sel_pieces.clone();
+        let l = &mut self.layers[li];
+        for pi in pieces {
+            let mut po = l.opts.parts.iter().find(|p| p.index == pi).cloned().unwrap_or(stitchforge::import::PartOpts { index: pi, ..Default::default() });
+            po.stitch = c;
+            l.opts.parts.retain(|p| p.index != pi);
+            if po.stitch != StitchChoice::Auto || po.angle_deg.is_some() {
+                l.opts.parts.push(po);
+            }
+        }
+        l.opts.parts.sort_by_key(|p| p.index);
+        self.dirty = true;
+    }
+
+    /// Move the picked pieces out of their layer: into a new layer of their
+    /// own (`into` None) or into another layer. Per-piece settings move with
+    /// them.
+    fn move_pieces(&mut self, li: usize, into: Option<usize>) {
+        let pieces = self.sel_pieces.clone();
+        let src = self.layers[li].clone();
+        if src.text.is_some() {
+            self.error = Some("Text stays text: turn it into shapes first (Type > Create outlines) to move its letters".into());
+            return;
+        }
+        let all = self.layer_pieces(li);
+        if pieces.is_empty() || pieces.len() >= all.len() && into.is_none() {
+            self.status = if pieces.is_empty() { "Pick pieces first: click the selected layer on the canvas".into() } else { "That's every piece: the layer is already that group".into() };
+            return;
+        }
+        self.hard_checkpoint();
+        let baked = src.baked();
+        let build = |keep: &dyn Fn(usize) -> bool| -> (Vec<Shape>, Vec<usize>) {
+            // shapes for the pieces kept, and their old piece numbers in order
+            let mut shapes = Vec::new();
+            let mut order = Vec::new();
+            let mut by_shape: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+            for (i, pc) in all.iter().enumerate() {
+                if keep(i) {
+                    by_shape.entry(pc.shape).or_default().push(i);
+                }
+            }
+            for (si, idx) in by_shape {
+                let base = &baked[si];
+                if all[idx[0]].line {
+                    shapes.push(base.clone());
+                    order.extend(idx);
+                    continue;
+                }
+                let rings: Vec<_> = idx.iter().flat_map(|i| all[*i].rings.clone()).collect();
+                let mut sh = base.clone();
+                sh.kind = ShapeKind::Area { rings: rings.clone(), rule: all[idx[0]].rule };
+                sh.curves = vector::rings_to_curves(&rings);
+                sh.reflatten();
+                shapes.push(sh);
+                order.extend(idx);
+            }
+            (shapes, order)
+        };
+        let remap = |order: &[usize]| -> Vec<stitchforge::import::PartOpts> {
+            order
+                .iter()
+                .enumerate()
+                .filter_map(|(new, old)| src.opts.parts.iter().find(|p| p.index == *old).map(|p| stitchforge::import::PartOpts { index: new, ..p.clone() }))
+                .collect()
+        };
+        let fresh = |l: &Layer, shapes: Vec<Shape>| -> Layer {
+            let mut n = Layer::new(l.id, l.name.clone(), shapes, l.is_outline);
+            n.custom = l.custom.clone();
+            n.opts = l.opts.clone();
+            n.visible = l.visible;
+            n.lock = l.lock;
+            n
+        };
+        let (keep_shapes, keep_order) = build(&|i| !pieces.contains(&i));
+        let (move_shapes, move_order) = build(&|i| pieces.contains(&i));
+        let n = move_order.len();
+        let mut moved_parts = remap(&move_order);
+        let target_name;
+        let new_id;
+        match into {
+            None => {
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut nl = fresh(&src, move_shapes);
+                nl.id = id;
+                let k = self.layers.iter().filter(|l| l.name.starts_with(&format!("{} group", src.name))).count() + 1;
+                nl.name = format!("{} group {k}", src.name);
+                nl.opts.parts = moved_parts;
+                target_name = nl.name.clone();
+                new_id = id;
+                self.layers.insert(li + 1, nl);
+            }
+            Some(t) => {
+                let tl = self.layers[t].clone();
+                if tl.text.is_some() {
+                    self.error = Some("Pieces can't go into a text layer".into());
+                    return;
+                }
+                let before = self.layer_pieces(t).len();
+                let mut shapes = tl.baked();
+                shapes.extend(move_shapes);
+                let mut nl = fresh(&tl, shapes);
+                for p in &mut moved_parts {
+                    p.index += before;
+                }
+                nl.opts.parts.extend(moved_parts);
+                target_name = nl.name.clone();
+                new_id = nl.id;
+                self.layers[t] = nl;
+            }
+        }
+        if keep_shapes.is_empty() {
+            self.layers.remove(li);
+        } else {
+            let mut kl = fresh(&src, keep_shapes);
+            kl.opts.parts = remap(&keep_order);
+            self.layers[li] = kl;
+        }
+        self.selected = Some(new_id);
+        self.multi = [new_id].into_iter().collect();
+        self.sel_pieces.clear();
+        self.focus_part = None;
+        self.dirty = true;
+        self.status = format!("{n} piece{} moved to {target_name}", if n == 1 { "" } else { "s" });
+    }
+
+    /// Join the picked pieces into one piece (they become one shape).
+    fn merge_pieces(&mut self, li: usize) {
+        let pieces = self.sel_pieces.clone();
+        if pieces.len() < 2 {
+            self.status = "Merge: Shift-click two or more pieces".into();
+            return;
+        }
+        let all = self.layer_pieces(li);
+        if pieces.iter().any(|i| all.get(*i).is_none_or(|p| p.line)) || self.layers[li].text.is_some() {
+            self.error = Some("Merge works on filled pieces".into());
+            return;
+        }
+        self.hard_checkpoint();
+        let inputs: Vec<(Vec<stitchforge::geom::Ring>, FillRule)> = pieces.iter().map(|i| (all[*i].rings.clone(), all[*i].rule)).collect();
+        let merged = vector::boolean(&inputs, BoolOp::Union);
+        let src = self.layers[li].clone();
+        let mut shapes: Vec<Shape> = Vec::new();
+        let baked = src.baked();
+        for (i, pc) in all.iter().enumerate() {
+            if pieces.contains(&i) {
+                continue;
+            }
+            let mut sh = baked[pc.shape].clone();
+            if !pc.line {
+                sh.kind = ShapeKind::Area { rings: pc.rings.clone(), rule: pc.rule };
+                sh.curves = vector::rings_to_curves(&pc.rings);
+                sh.reflatten();
+            }
+            shapes.push(sh);
+        }
+        let mut sh = baked[all[pieces[0]].shape].clone();
+        sh.kind = ShapeKind::Area { rings: merged.clone(), rule: FillRule::NonZero };
+        sh.curves = vector::rings_to_curves(&merged);
+        sh.reflatten();
+        shapes.insert(0, sh);
+        let mut nl = Layer::new(src.id, src.name.clone(), shapes, src.is_outline);
+        nl.custom = src.custom.clone();
+        nl.opts = src.opts.clone();
+        nl.opts.parts.clear(); // numbering changed
+        nl.visible = src.visible;
+        self.layers[li] = nl;
+        self.sel_pieces.clear();
+        self.focus_part = None;
+        self.dirty = true;
+        self.status = format!("{} pieces merged into one", pieces.len());
+    }
+
+    /// Delete the picked pieces.
+    fn delete_pieces(&mut self, li: usize) {
+        let all = self.layer_pieces(li).len();
+        if self.sel_pieces.len() >= all {
+            self.layer_action("del", li);
+            return;
+        }
+        // moving them into a scratch layer and dropping it reuses the bookkeeping
+        let n = self.sel_pieces.len();
+        self.move_pieces(li, None);
+        if let Some(t) = self.sel_idx() {
+            self.layers.remove(t);
+            self.selected = self.layers.get(li).map(|l| l.id);
+            self.multi = self.selected.into_iter().collect();
+        }
+        self.status = format!("{n} piece{} deleted", if n == 1 { "" } else { "s" });
+    }
+
+    /// The sewn part (object sequence number) of layer `li` nearest to `p`
+    /// (design mm), if it is within `tol` mm of one of its stitches.
+    fn part_at(&self, li: usize, p: Pt, tol: f64) -> Option<usize> {
+        let d = self.design.as_ref()?;
+        let seg = |a: Pt, b: Pt| -> f64 {
+            let ab = b.sub(a);
+            let l2 = ab.x * ab.x + ab.y * ab.y;
+            let t = if l2 < 1e-12 { 0.0 } else { (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / l2).clamp(0.0, 1.0) };
+            p.dist(Pt::new(a.x + ab.x * t, a.y + ab.y * t))
+        };
+        let mut best: Option<(f64, usize)> = None;
+        for o in d.objects.iter().filter(|o| o.layer == li) {
+            let (a, z) = o.cmd_range;
+            let mut prev: Option<Pt> = None;
+            let mut near = f64::MAX;
+            for c in &d.cmds[a..z.min(d.cmds.len())] {
+                match c {
+                    Cmd::Stitch(q) => {
+                        near = near.min(match prev { Some(pp) => seg(pp, *q), None => p.dist(*q) });
+                        prev = Some(*q);
+                    }
+                    _ => prev = None,
+                }
+            }
+            if near <= tol && best.is_none_or(|(b, _)| near < b) {
+                best = Some((near, o.sequence));
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+
+    /// Select every visible layer sewn in the same thread as layer `li`.
+    fn select_same_thread(&mut self, li: usize) {
+        let want = self.layer_thread(li).map(|t| (t.brand.clone(), t.code.clone()));
+        let rgb = self.layers[li].shapes.first().map(|s| s.rgb);
+        let ids: Vec<u64> = (0..self.layers.len())
+            .filter(|&j| self.layers[j].visible)
+            .filter(|&j| match &want {
+                Some(w) => self.layer_thread(j).map(|t| (t.brand.clone(), t.code.clone())).as_ref() == Some(w),
+                None => self.layers[j].shapes.first().map(|s| s.rgb) == rgb,
+            })
+            .map(|j| self.layers[j].id)
+            .collect();
+        self.focus_part = None;
+        self.selected = Some(self.layers[li].id);
+        self.multi = ids.iter().copied().collect();
+        self.status = format!("{} layer{} in this thread selected", ids.len(), if ids.len() == 1 { "" } else { "s" });
+    }
+
     fn layers_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Layers").strong());
@@ -2795,7 +3238,7 @@ impl App {
         });
         ui.label(
             RichText::new(
-                "Sews top to bottom. Click to select · STOP = machine stop before that layer.",
+                "Sews top to bottom. Click to select; click a selected layer on the canvas (or Alt-click) to pick one piece · STOP = machine stop before that layer.",
             )
             .weak()
             .small(),
@@ -2811,6 +3254,9 @@ impl App {
         let mut toggle_exp: Option<u64> = None;
         let mut focus: Option<(u64, usize)> = None;
         let mut own_layer: Option<(usize, usize)> = None;
+        let mut same_thread: Option<usize> = None;
+        let mut hover: Option<(u64, Option<usize>)> = None;
+        let scroll_to = std::mem::take(&mut self.scroll_to_part);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (li, l) in self.layers.iter().enumerate() {
                 let open = self.expanded.contains(&l.id);
@@ -2838,9 +3284,23 @@ impl App {
                         } else if l.embroidery.edited {
                             ui.label(RichText::new("edited").small().color(Color32::from_rgb(90, 150, 240))).on_hover_text("Stitches edited by hand");
                         }
-                        if ui.add(egui::Label::new(name).sense(Sense::click()).truncate()).clicked() {
+                        let nr = ui.add(egui::Label::new(name).sense(Sense::click()).truncate());
+                        if nr.hovered() {
+                            hover = Some((l.id, None));
+                        }
+                        if nr.clicked() {
                             select = Some(l.id);
                         }
+                        nr.context_menu(|ui| {
+                            if ui.button("Select every layer in this thread").clicked() {
+                                same_thread = Some(li);
+                                ui.close();
+                            }
+                            if objs.len() > 1 && ui.button(if open { "Hide its pieces" } else { "Show its pieces" }).clicked() {
+                                toggle_exp = Some(l.id);
+                                ui.close();
+                            }
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             // STOP chip
                             let stop_now = self.layer_stop(li).unwrap_or(false);
@@ -2881,20 +3341,32 @@ impl App {
                             let angle = if has_angle(o.stitch_type) { format!(" · {:.0}°", o.angle_deg) } else { String::new() };
                             let on = self.focus_part == Some((l.id, o.sequence));
                             ui.horizontal(|ui| {
-                                let text = RichText::new(format!("#{}  {}{} · {} stitches", o.sequence, o.stitch_type, angle, group(o.stitches))).small();
-                                if ui.selectable_label(on, text).on_hover_text("Click to pick this part: it shows on the canvas and its own settings open on the right").clicked() {
+                                let piece = if many { format!("{}  ", piece_short(&o.label, &l.name)) } else { String::new() };
+                                let text = RichText::new(format!("{piece}{}{} · {} st", o.stitch_type, angle, group(o.stitches))).small();
+                                let r = ui.selectable_label(on, text).on_hover_text(format!("#{} {} — click to pick this piece: it is outlined on the canvas and its own settings open on the right", o.sequence, o.label));
+                                if r.hovered() {
+                                    hover = Some((l.id, Some(o.sequence)));
+                                }
+                                if on && scroll_to {
+                                    r.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if r.clicked() {
                                     focus = Some((l.id, o.sequence));
                                 }
                                 if l.opts.parts.iter().any(|p| p.index + 1 == o.label.rsplit(' ').next().and_then(|t| t.parse::<usize>().ok()).unwrap_or(0)) {
                                     ui.label(RichText::new("own settings").small().color(Color32::from_rgb(90, 150, 240)));
                                 }
-                                let _ = (many, k);
+                                let _ = k;
                             });
                         }
                     });
                 }
             }
         });
+        self.hover_obj = hover;
+        if let Some(li) = same_thread {
+            self.select_same_thread(li);
+        }
         if let Some(id) = toggle_exp {
             if !self.expanded.remove(&id) {
                 self.expanded.insert(id);
@@ -3437,8 +3909,9 @@ impl App {
             });
 
             section(ui, "Stitching");
+            let own_type = l.opts.parts.iter().filter(|p| p.stitch != StitchChoice::Auto).count();
             ui.horizontal(|ui| {
-                ui.label("Type");
+                ui.label(if own_type > 0 { "Layer type" } else { "Type" });
                 egui::ComboBox::from_id_salt("stitch")
                     .selected_text(l.opts.stitch.label())
                     .show_ui(ui, |ui| {
@@ -3452,6 +3925,26 @@ impl App {
                         }
                     });
             });
+            if own_type > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{own_type} piece{} keep{} their own type",
+                            if own_type == 1 { "" } else { "s" },
+                            if own_type == 1 { "s" } else { "" }
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(196, 130, 20)),
+                    );
+                    if ui.small_button("Use the layer type for all").on_hover_text("Clear the pieces' own stitch type so the whole layer follows this type").clicked() {
+                        for p in &mut l.opts.parts {
+                            p.stitch = StitchChoice::Auto;
+                        }
+                        l.opts.parts.retain(|p| p.angle_deg.is_some());
+                        changed = true;
+                    }
+                });
+            }
             let is_outline_layer = l
                 .shapes
                 .iter()
@@ -3700,8 +4193,8 @@ impl App {
                         changed = true;
                     }
                     let shown = l.opts.column_width.or(art_width).unwrap_or(3.0);
-                    if let Some(w) = num_field(ui, "col-width", shown, 1, "mm") {
-                        if w > 0.2 {
+                    if let Some(w) = num_field(ui, "col-width", shown, 2, "mm") {
+                        if w >= 0.02 {
                             l.opts.column_width = Some(w.min(12.0));
                             changed = true;
                         }
@@ -4111,6 +4604,27 @@ impl App {
         }
     }
 
+    /// Show the next (or previous) name, moving to its drop when needed.
+    fn step_name(&mut self, delta: i64) {
+        let names = self.drops.names();
+        if names.is_empty() {
+            return;
+        }
+        let cur = names
+            .iter()
+            .position(|n| n.drop == self.drop_view && n.pos == self.drop_sel)
+            .unwrap_or(0) as i64;
+        let k = (cur + delta).clamp(0, names.len() as i64 - 1) as usize;
+        let n = &names[k];
+        if n.drop != self.drop_view {
+            self.drop_view = n.drop;
+            self.dirty = true;
+            self.quiet_regen = true;
+        }
+        self.drop_sel = n.pos;
+        self.drop_overlay = false;
+    }
+
     /// Left panel in the Name drops tab: the drop shown as its layers.
     fn drops_panel(&mut self, ui: &mut egui::Ui) {
         let n = self.drops.drop_count();
@@ -4141,6 +4655,29 @@ impl App {
             }
         });
         ui.label(RichText::new("Each drop is one machine file: the logo on all heads, then a stop before every name. Click a name to see it.").weak().small());
+        if n > 0 {
+            let names = self.drops.names();
+            let cur = names.iter().position(|s| s.drop == self.drop_view && s.pos == self.drop_sel);
+            let run = names.iter().find(|s| s.drop == self.drop_view).map(|s| s.run.clone()).unwrap_or_default();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(cur.is_some_and(|c| c > 0), egui::Button::new("◀ Name")).on_hover_text("Previous name (←)").clicked() {
+                    self.step_name(-1);
+                }
+                ui.label(match cur {
+                    Some(c) => format!("{} of {}", c + 1, names.len()),
+                    None => format!("{} names", names.len()),
+                });
+                if ui.add_enabled(cur.is_none_or(|c| c + 1 < names.len()), egui::Button::new("Name ▶")).on_hover_text("Next name (→)").clicked() {
+                    self.step_name(1);
+                }
+                ui.separator();
+                ui.toggle_value(&mut self.drop_overlay, "Overlay")
+                    .on_hover_text("Show every name of this drop on top of each other, with the logo, to check they line up");
+            });
+            if !run.is_empty() {
+                ui.label(RichText::new(format!("Run: {run}")).small().strong());
+            }
+        }
         ui.separator();
         if let Some(p) = self.drops.problem(&self.layers) {
             ui.label(
@@ -4309,33 +4846,6 @@ impl App {
                 changed |= ui.selectable_value(&mut d.order, drops_mod::Order::AToZ, "A–Z").changed();
                 changed |= ui.selectable_value(&mut d.order, drops_mod::Order::LastName, "By last name").changed();
             });
-            ui.horizontal(|ui| {
-                ui.label("Group by").on_hover_text("Keep names of one garment, size or team together");
-                let shown = d
-                    .group_column
-                    .and_then(|c| headers.get(c).cloned())
-                    .unwrap_or("No grouping".into());
-                egui::ComboBox::from_id_salt("group-col")
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(d.group_column.is_none(), "No grouping").clicked() {
-                            d.group_column = None;
-                            changed = true;
-                        }
-                        for (i, h) in headers.iter().enumerate() {
-                            if ui.selectable_label(d.group_column == Some(i), h).clicked() {
-                                d.group_column = Some(i);
-                                changed = true;
-                            }
-                        }
-                    });
-            });
-            if d.group_column.is_some() {
-                changed |= ui
-                    .checkbox(&mut d.group_new_drop, "Each group starts a new drop")
-                    .on_hover_text("A drop never mixes groups, so one hooping run is one garment or size")
-                    .changed();
-            }
         }
 
         section(ui, "2 · Layers");
@@ -4400,49 +4910,98 @@ impl App {
             });
         }
 
-        section(ui, "3 · Machine");
+        section(ui, "3 · Runs and machines");
         {
+            let headers = self
+                .drops
+                .table
+                .as_ref()
+                .map(|t| t.headers(self.drops.first_row_headers))
+                .unwrap_or_default();
+            let all = self.drops.names();
             let d = &mut self.drops;
             ui.horizontal(|ui| {
-                ui.label("Heads");
+                ui.label("Machine heads");
                 if let Some(h) = num_field(ui, "heads", d.heads as f64, 0, "") {
+                    let old = d.heads;
                     d.heads = (h.round() as usize).clamp(1, 60);
-                    d.per_drop = d.per_drop.clamp(1, d.heads * 2);
+                    // keep the same number of rounds per drop
+                    d.per_drop = (d.per_drop * d.heads / old.max(1)).clamp(1, d.heads * 2);
                     changed = true;
                 }
-                ui.label("Names per drop");
-                if let Some(n) = num_field(ui, "per-drop", d.per_drop as f64, 0, "") {
-                    d.per_drop = (n.round() as usize).clamp(1, d.heads * 2);
-                    changed = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.small_button(format!("= heads ({})", d.heads)).clicked() {
+                ui.label("Rounds per drop");
+                let two = d.per_drop > d.heads;
+                if ui.selectable_label(!two, "1").on_hover_text("One name per head in each drop").clicked() {
                     d.per_drop = d.heads;
                     changed = true;
                 }
-                if ui
-                    .small_button(format!("= 2 × heads ({})", d.heads * 2))
-                    .clicked()
-                {
+                if ui.selectable_label(two, "2").on_hover_text("Two names per head: the second round sews after the first, same hooping").clicked() {
                     d.per_drop = d.heads * 2;
                     changed = true;
                 }
             });
-            if d.per_drop > d.heads {
-                ui.label(
-                    RichText::new(format!(
-                        "Names {}–{} of each drop are a second pass on heads 1–{}.",
-                        d.heads + 1,
-                        d.per_drop,
-                        d.per_drop - d.heads
-                    ))
-                    .weak()
-                    .small(),
-                );
+            ui.horizontal(|ui| {
+                ui.label("Split into runs by").on_hover_text("One run per garment colour (or size, team…): a run never mixes them, and each run can go on its own machine");
+                let shown = d
+                    .group_column
+                    .and_then(|c| headers.get(c).cloned())
+                    .unwrap_or("One run (no split)".into());
+                egui::ComboBox::from_id_salt("group-col")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(d.group_column.is_none(), "One run (no split)").clicked() {
+                            d.group_column = None;
+                            changed = true;
+                        }
+                        for (i, h) in headers.iter().enumerate() {
+                            if ui.selectable_label(d.group_column == Some(i), h).clicked() {
+                                d.group_column = Some(i);
+                                d.group_new_drop = true;
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            // one row per run: names, its machine's heads, drops
+            let runs = d.runs(&all);
+            if runs.len() > 1 || d.group_column.is_some() {
+                egui::Grid::new("runs").num_columns(4).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
+                    ui.label(RichText::new("Run").small().weak());
+                    ui.label(RichText::new("Names").small().weak());
+                    ui.label(RichText::new("Heads").small().weak());
+                    ui.label(RichText::new("Drops").small().weak());
+                    ui.end_row();
+                    for r in &runs {
+                        let title = if r.name.is_empty() { "All names".to_string() } else { r.name.clone() };
+                        ui.label(if r.long { RichText::new(title).color(Color32::from_rgb(196, 130, 20)) } else { RichText::new(title) });
+                        ui.label(r.names.to_string());
+                        if r.long {
+                            ui.label(RichText::new(format!("{}", r.heads)).weak()).on_hover_text("Long names go on the same machine as the rest of their garment");
+                        } else if let Some(h) = num_field(ui, &format!("rh-{}", r.group), r.heads as f64, 0, "") {
+                            let h = (h.round() as usize).clamp(1, 60);
+                            if h == d.heads {
+                                d.run_heads.remove(&r.group);
+                            } else {
+                                d.run_heads.insert(r.group.clone(), h);
+                            }
+                            changed = true;
+                        }
+                        ui.label((r.last_drop - r.first_drop + 1).to_string());
+                        ui.end_row();
+                    }
+                });
             }
             changed |= ui
                 .checkbox(&mut d.logo_every_drop, "Sew the logo in every drop")
+                .changed();
+        }
+
+        section(ui, "4 · Name size and spot");
+        {
+            let d = &mut self.drops;
+            changed |= ui
+                .checkbox(&mut d.center, "Centre every name on the name spot")
+                .on_hover_text("Each name's middle sits on the middle of the name layer, across and up-down")
                 .changed();
             ui.horizontal(|ui| {
                 let mut on = d.max_width_mm.is_some();
@@ -4458,8 +5017,8 @@ impl App {
                 }
             });
             if d.max_width_mm.is_some() {
-                ui.horizontal(|ui| {
-                    ui.label("Long names");
+                ui.label("Names that are wider:");
+                ui.horizontal_wrapped(|ui| {
                     changed |= ui
                         .selectable_value(&mut d.fit, drops_mod::Fit::Condense, "Narrow, then shrink")
                         .on_hover_text("Letters get narrower first so the name keeps its height; only very long names also get smaller")
@@ -4467,6 +5026,10 @@ impl App {
                     changed |= ui
                         .selectable_value(&mut d.fit, drops_mod::Fit::Shrink, "Shrink")
                         .on_hover_text("The whole name gets smaller, keeping its proportions")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut d.fit, drops_mod::Fit::Separate, "Keep size, own run")
+                        .on_hover_text("Long names stay full size and sew in a run of their own, so they can go in a bigger hoop or get a second look")
                         .changed();
                 });
                 if d.fit == drops_mod::Fit::Condense {
@@ -4487,13 +5050,23 @@ impl App {
             section(
                 ui,
                 &format!(
-                    "4 · {} names in {} drop file(s)",
+                    "5 · {} names in {} drop file(s)",
                     names.len(),
                     self.drops.drop_count()
                 ),
             );
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    for (i, l) in self.drops.summary(&names).iter().enumerate() {
+                        let t = RichText::new(l).small();
+                        ui.label(if i == 0 { t.strong() } else if l.contains("long name") { t.color(Color32::from_rgb(196, 130, 20)) } else { t });
+                    }
+                });
             ui.label(
-                RichText::new("Fix a name by typing over it. Click a row to show its drop.")
+                RichText::new("Fix a name by typing over it. Click a row to see it with the logo; ← → step through names.")
                     .weak()
                     .small(),
             );
@@ -4522,11 +5095,7 @@ impl App {
             }
             let mut edit: Option<(usize, Option<String>)> = None;
             let mut show: Option<(usize, usize)> = None;
-            let groups = if self.drops.group_column.is_some() {
-                names.iter().map(|n| n.group.as_str()).collect::<std::collections::BTreeSet<_>>().len()
-            } else {
-                0
-            };
+            let groups = names.iter().map(|n| n.run.as_str()).collect::<std::collections::BTreeSet<_>>().len();
             let list_h = (((names.len() + groups) as f32) * 25.0).min(300.0);
             egui::ScrollArea::vertical()
                 .id_salt("names")
@@ -4536,9 +5105,10 @@ impl App {
                 .show(ui, |ui| {
                     let mut last_group: Option<&str> = None;
                     for n in &names {
-                        if self.drops.group_column.is_some() && last_group != Some(n.group.as_str()) {
-                            ui.label(RichText::new(if n.group.is_empty() { "(blank)".to_string() } else { n.group.clone() }).small().strong());
-                            last_group = Some(n.group.as_str());
+                        if groups > 1 && last_group != Some(n.run.as_str()) {
+                            let t = if n.run.is_empty() { "(blank)".to_string() } else { format!("{} · {}-head", n.run, n.heads) };
+                            ui.label(if n.long { RichText::new(t).small().strong().color(Color32::from_rgb(196, 130, 20)) } else { RichText::new(t).small().strong() });
+                            last_group = Some(n.run.as_str());
                         }
                         let here = n.drop == self.drop_view
                             && Some(n.index)
@@ -4586,7 +5156,10 @@ impl App {
                             }
                             if let Some(f) = fit.get(&n.index) {
                                 let warn = Color32::from_rgb(196, 130, 20);
-                                if f.height_mm < min_h - 0.05 {
+                                if n.long {
+                                    ui.label(RichText::new(format!("{:.2} in", f.width_mm / 25.4)).small().color(warn))
+                                        .on_hover_text("Wider than the limit: kept full size in its own run");
+                                } else if f.height_mm < min_h - 0.05 {
                                     ui.label(RichText::new(format!("{:.1} mm", f.height_mm)).small().color(Color32::from_rgb(200, 60, 40)))
                                         .on_hover_text(format!("Letters {:.1} mm tall: under the {:.1} mm minimum for {}", f.height_mm, min_h, weight.label()));
                                 } else if f.sy < 0.999 {
@@ -4625,9 +5198,9 @@ impl App {
             if ui
                 .add_enabled(
                     self.design.is_some(),
-                    egui::Button::new(RichText::new("Export all drops…").strong()),
+                    egui::Button::new(RichText::new("Export all runs and drops…").strong()),
                 )
-                .on_hover_text("Machine files for every drop + printable run sheet")
+                .on_hover_text("Every run and drop as machine files, an operator sheet per drop, and one run sheet that says how many drops, heads and names, and which long names need their own run")
                 .clicked()
             {
                 self.show_export = true;
@@ -5153,7 +5726,35 @@ impl App {
         if !object_edit && resp.clicked() && editing {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let hit = hit_layer(pos, &self.layers, zoom);
-                let shift = ui.input(|i| i.modifiers.shift);
+                let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
+                // (test hook: the test display can't hold Shift down)
+                let shift = shift || (std::env::var("SF_TEST_SHIFT").is_ok() && !self.sel_pieces.is_empty());
+                // Click a layer that is already selected (or Alt/Option-click
+                // any layer) to pick the one piece under the pointer.
+                // Shift-click more pieces of that layer to add or remove them.
+                let in_pieces = shift && !self.sel_pieces.is_empty() && hit == Some(self.pieces_layer);
+                let piece = hit.filter(|id| in_pieces || (!shift && (alt || (self.selected == Some(*id) && self.multi.len() <= 1)))).and_then(|id| {
+                    let li = self.layers.iter().position(|l| l.id == id)?;
+                    let tol = ((6.0 / zoom) as f64).max(0.4);
+                    let p = to_mm(pos);
+                    let idx = self.piece_at_geo(li, p, tol).or_else(|| {
+                        let seq = self.part_at(li, p, tol)?;
+                        let d = self.design.as_ref()?;
+                        d.objects.iter().find(|o| o.layer == li && o.sequence == seq).map(|o| piece_number(&o.label))
+                    })?;
+                    Some((id, idx))
+                });
+                if let Some((id, idx)) = piece {
+                    let mut set = if in_pieces { self.sel_pieces.clone() } else { Vec::new() };
+                    if let Some(k) = set.iter().position(|i| *i == idx) {
+                        set.remove(k);
+                    } else {
+                        set.push(idx);
+                        set.sort();
+                    }
+                    self.pick_pieces(id, set);
+                } else {
+                self.focus_part = None;
                 match hit {
                     Some(id) if shift => {
                         if self.multi.contains(&id) && self.multi.len() > 1 {
@@ -5170,6 +5771,7 @@ impl App {
                         self.selected = hit;
                         self.multi = hit.into_iter().collect();
                     }
+                }
                 }
                 if let (Some(li), Tool::Nodes | Tool::Stitches) = (self.sel_idx(), self.tool) {
                     if self.tool == Tool::Nodes {
@@ -5272,7 +5874,12 @@ impl App {
         let sel_layer = if editing { self.sel_idx() } else { None };
         let moving = self.moving.filter(|m| m.len() > 0.0);
         // Name drops: all names share one spot, so show only the chosen one.
-        let only_name: Option<(usize, usize)> = if self.tab == Tab::Drops {
+        let overlay_from: Option<usize> = if self.tab == Tab::Drops && self.drop_overlay {
+            self.drop_info.as_ref().map(|(n_logo, _)| *n_logo)
+        } else {
+            None
+        };
+        let only_name: Option<(usize, usize)> = if self.tab == Tab::Drops && !self.drop_overlay {
             self.drop_info
                 .as_ref()
                 .map(|(n_logo, _)| (*n_logo, *n_logo + self.drop_sel))
@@ -5286,7 +5893,8 @@ impl App {
         };
         let view = self.view;
         let show_jumps = self.show_jumps;
-        let rope = if view == View::ThreeD { rope_id } else { None };
+        let detail = self.detail;
+        let rope = if view == View::ThreeD && detail == Detail::Realistic { rope_id } else { None };
         let draw_obj = |o: &stitchforge::design::ObjectInfo, shift: Pt, painter: &egui::Painter| {
             let (a, z) = o.cmd_range;
             if a >= end {
@@ -5308,6 +5916,7 @@ impl App {
                 rect.expand(20.0),
                 if o.puff { 2.2 } else { 1.0 },
                 rope,
+                detail,
             ));
         };
         let hide_layer = match self.edit {
@@ -5333,6 +5942,7 @@ impl App {
                 *next += 1;
             }
         };
+        let mut name_boxes: std::collections::BTreeMap<usize, Rect> = Default::default();
         for o in d.objects.iter().filter(|_| !vector_view) {
             draw_pieces_until(o.cmd_range.0, &mut next_piece, &painter);
             if moving.is_some() && moving_set.contains(&o.layer) {
@@ -5346,10 +5956,111 @@ impl App {
                     continue;
                 }
             }
+            // overlay: every name as thin lines in its own colour, so the
+            // outlines can be compared
+            if let Some(n_logo) = overlay_from.filter(|n| o.layer >= *n) {
+                let (a, z) = o.cmd_range;
+                if a < end {
+                    let to = |p: Pt| to_screen(p);
+                    painter.extend(stitch_shapes(d, a, z.min(end), [150, 150, 150], &to, zoom * 0.25, View::Flat, false, rect.expand(20.0), 1.0, None, detail));
+                    // each name's box in its own colour: the boxes share a
+                    // middle when the names are centred
+                    let mut bb = Rect::NOTHING;
+                    for c in &d.cmds[a..z.min(end)] {
+                        if let Cmd::Stitch(p) = c {
+                            bb.extend_with(to(*p));
+                        }
+                    }
+                    if bb.is_positive() {
+                        let e = name_boxes.entry(o.layer - n_logo).or_insert(Rect::NOTHING);
+                        *e = e.union(bb);
+                    }
+                }
+                continue;
+            }
             draw_obj(o, Pt::new(0.0, 0.0), &painter);
         }
         if !vector_view {
             draw_pieces_until(usize::MAX, &mut next_piece, &painter);
+        }
+        // overlay: each name's box in its own colour, with its middle marked;
+        // centred names share one middle
+        for (k, bb) in &name_boxes {
+            const TINT: [[u8; 3]; 6] = [[220, 60, 50], [40, 120, 220], [30, 160, 90], [200, 120, 20], [150, 70, 200], [20, 160, 170]];
+            let t = TINT[k % 6];
+            let col = Color32::from_rgb(t[0], t[1], t[2]);
+            painter.rect_stroke(*bb, 0.0, Stroke::new(1.5_f32, col), egui::StrokeKind::Middle);
+            let c = bb.center();
+            painter.line_segment([c - Vec2::new(6.0, 0.0), c + Vec2::new(6.0, 0.0)], Stroke::new(1.5_f32, col));
+            painter.line_segment([c - Vec2::new(0.0, 6.0), c + Vec2::new(0.0, 6.0)], Stroke::new(1.5_f32, col));
+        }
+        // name drops: the width limit as two guide lines either side of the
+        // name spot (red when the name shown is wider)
+        if self.tab == Tab::Drops {
+            let tpl = self.drops.name_layer.and_then(|id| self.layers.iter().find(|l| l.id == id));
+            if let (Some(max), Some(t), Some((n_logo, slots))) = (self.drops.max_width_mm, tpl, &self.drop_info) {
+                let b = t.bbox();
+                if b.is_valid() {
+                    let c = b.center();
+                    let h = b.height().max(4.0) * 0.9 + 3.0;
+                    let shown = slots.get(self.drop_sel).map(|s| s.index);
+                    let over = if self.drop_overlay {
+                        slots.iter().any(|s| self.drop_fit.iter().any(|(i, f)| *i == s.index && f.width_mm > max + 0.05))
+                    } else {
+                        shown.and_then(|i| self.drop_fit.iter().find(|(k, _)| *k == i)).is_some_and(|(_, f)| f.width_mm > max + 0.05)
+                    };
+                    let col = if over { Color32::from_rgb(220, 60, 50) } else { Color32::from_rgb(40, 170, 120) };
+                    for sx in [-1.0, 1.0] {
+                        let x = c.x + sx * max / 2.0;
+                        let (a, z) = (to_screen(Pt::new(x, c.y - h)), to_screen(Pt::new(x, c.y + h)));
+                        painter.extend(egui::Shape::dashed_line(&[a, z], Stroke::new(1.5, col), 6.0, 4.0));
+                    }
+                    let lbl = to_screen(Pt::new(c.x, c.y + h));
+                    painter.text(lbl + Vec2::new(0.0, 4.0), egui::Align2::CENTER_TOP, format!("max {:.2} in", max / 25.4), egui::FontId::proportional(11.0), col);
+                    let _ = n_logo;
+                }
+            }
+        }
+        // picked pieces: their outlines in the highlight colour
+        if !self.sel_pieces.is_empty() {
+            if let Some(li) = self.layers.iter().position(|l| l.id == self.pieces_layer) {
+                let hi = Color32::from_rgb(255, 196, 0);
+                let all = self.layer_pieces(li);
+                for i in &self.sel_pieces {
+                    if let Some(pc) = all.get(*i) {
+                        for r in &pc.rings {
+                            let mut pts: Vec<Pos2> = r.iter().map(|p| to_screen(*p)).collect();
+                            if !pc.line {
+                                if let Some(f) = pts.first().copied() {
+                                    pts.push(f);
+                                }
+                            }
+                            if pts.len() >= 2 {
+                                painter.add(EShape::line(pts.clone(), Stroke::new(4.0_f32, Color32::from_black_alpha(120))));
+                                painter.add(EShape::line(pts, Stroke::new(2.0_f32, hi)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // hovering a row in the layers list: outline that layer or piece
+        if let Some((lid, seq)) = self.hover_obj {
+            if let Some(li) = self.layers.iter().position(|l| l.id == lid) {
+                let hi = Color32::from_rgba_unmultiplied(80, 170, 255, 200);
+                let mut bb = Rect::NOTHING;
+                for o in d.objects.iter().filter(|o| o.layer == li && seq.is_none_or(|s| s == o.sequence)) {
+                    let (a, z) = o.cmd_range;
+                    for c in &d.cmds[a..z.min(d.cmds.len())] {
+                        if let Cmd::Stitch(p) = c {
+                            bb.extend_with(to_screen(*p));
+                        }
+                    }
+                }
+                if bb.is_positive() {
+                    painter.rect_stroke(bb.expand(3.0), 3.0, Stroke::new(1.5_f32, hi), egui::StrokeKind::Outside);
+                }
+            }
         }
         // the part picked in the layers list: its stitches outlined in the
         // highlight colour, and a box round it
@@ -6329,6 +7040,13 @@ impl App {
         if self.edit != Edit::None {
             self.end_edit();
         }
+        // pieces picked: cut only those, and keep the halves in the layer
+        // as separate pieces (ready to group or restitch)
+        if let Some(li) = self.sel_idx().filter(|_| !self.sel_pieces.is_empty()) {
+            if self.layers[li].id == self.pieces_layer && self.layers[li].text.is_none() && self.knife_pieces(li, a, b) {
+                return;
+            }
+        }
         let crosses = |s: &Self, li: usize| -> bool {
             let (rings, paths) = s.layer_geometry(li);
             stitchforge::cut::knife_rings(&rings, FillRule::EvenOdd, a, b).is_some()
@@ -6370,6 +7088,65 @@ impl App {
         } else {
             format!("Cut {made} layers in two")
         };
+    }
+
+    /// Knife across the picked pieces of layer `li`. False when the line
+    /// doesn't cut them (then the knife works on whole layers as usual).
+    fn knife_pieces(&mut self, li: usize, a: Pt, b: Pt) -> bool {
+        let all = self.layer_pieces(li);
+        let picked: Vec<usize> = self.sel_pieces.iter().copied().filter(|i| all.get(*i).is_some_and(|p| !p.line)).collect();
+        let rings: Vec<stitchforge::geom::Ring> = picked.iter().flat_map(|i| all[*i].rings.clone()).collect();
+        let Some((l, r)) = stitchforge::cut::knife_rings(&rings, FillRule::EvenOdd, a, b) else {
+            return false;
+        };
+        self.hard_checkpoint();
+        let src = self.layers[li].clone();
+        let baked = src.baked();
+        let piece_shape = |pc: &LayerPiece, rings: Vec<stitchforge::geom::Ring>, rule: FillRule| -> Shape {
+            let mut sh = baked[pc.shape].clone();
+            sh.kind = ShapeKind::Area { rings: rings.clone(), rule };
+            sh.curves = vector::rings_to_curves(&rings);
+            sh.reflatten();
+            sh
+        };
+        // every other piece as its own shape, in the same order, so the
+        // piece numbers (and their own settings) stay put
+        let mut shapes = Vec::new();
+        let mut parts = Vec::new();
+        for (i, pc) in all.iter().enumerate() {
+            if picked.contains(&i) {
+                continue;
+            }
+            if let Some(p) = src.opts.parts.iter().find(|p| p.index == i) {
+                parts.push(stitchforge::import::PartOpts { index: shapes.len(), ..p.clone() });
+            }
+            shapes.push(if pc.line { baked[pc.shape].clone() } else { piece_shape(pc, pc.rings.clone(), pc.rule) });
+        }
+        let first = &all[picked[0]];
+        let own = if picked.len() == 1 { src.opts.parts.iter().find(|p| p.index == picked[0]).cloned() } else { None };
+        let mut halves = Vec::new();
+        for half in [l, r] {
+            // a half may itself be several pieces: each its own shape
+            for isl in stitchforge::geom::split_islands(&half, FillRule::EvenOdd) {
+                if let Some(p) = &own {
+                    parts.push(stitchforge::import::PartOpts { index: shapes.len(), ..p.clone() });
+                }
+                halves.push(shapes.len());
+                shapes.push(piece_shape(first, isl, FillRule::EvenOdd));
+            }
+        }
+        let mut nl = Layer::new(src.id, src.name.clone(), shapes, src.is_outline);
+        nl.custom = src.custom.clone();
+        nl.opts = src.opts.clone();
+        nl.opts.parts = parts;
+        nl.visible = src.visible;
+        nl.lock = src.lock;
+        self.layers[li] = nl;
+        self.dirty = true;
+        let id = src.id;
+        self.pick_pieces(id, halves.clone());
+        self.status = format!("Cut into {} pieces, all picked: Shift-click to keep the ones you want, then New layer to group them", halves.len());
+        true
     }
 
     fn apply_eraser(&mut self, lasso: &[Pt]) {
@@ -6939,7 +7716,7 @@ impl App {
                 if self.border_outline {
                     ui.horizontal(|ui| {
                         ui.label("Satin width");
-                        ui.add(egui::DragValue::new(&mut self.border_width).speed(0.05).range(0.6..=8.0).suffix(" mm").max_decimals(1));
+                        ui.add(egui::DragValue::new(&mut self.border_width).speed(0.02).range(0.02..=8.0).suffix(" mm").max_decimals(2));
                     });
                 }
                 if ui.button(RichText::new("Add border").strong()).clicked() {
@@ -7331,6 +8108,11 @@ impl App {
             workspace: self.workspace.key().into(),
             keys: if self.ai_keys { "illustrator" } else { "classic" }.into(),
             libs: self.libs.iter().filter(|l| l.on && !l.key.starts_with("design:")).map(|l| l.key.clone()).collect(),
+            #[cfg(not(target_arch = "wasm32"))]
+            library: self.library.root.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            #[cfg(target_arch = "wasm32")]
+            library: String::new(),
+            detail: self.detail.key().into(),
         });
     }
 
@@ -7429,6 +8211,11 @@ impl App {
                 if item(ui, true, "Open…", &kb("O")) {
                     ui.close();
                     self.guard(Pending::Open, &ctx);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if item(ui, true, "Design library…", &kb("L")) {
+                    ui.close();
+                    self.library.open = true;
                 }
                 ui.separator();
                 if item(ui, has, "Save", &kb("S")) {
@@ -7577,6 +8364,12 @@ impl App {
                     self.selected = None;
                     self.focus_part = None;
                 }
+                if item(ui, sel.is_some() && self.tab == Tab::Design, "Same thread as selected", "") {
+                    ui.close();
+                    if let Some(li) = sel {
+                        self.select_same_thread(li);
+                    }
+                }
             });
             ui.menu_button("View", |ui| {
                 ui.set_min_width(220.0);
@@ -7584,6 +8377,15 @@ impl App {
                     if ui.add(egui::Button::selectable(self.view == *v, v.label()).shortcut_text(format!("{}", k + 1))).clicked() {
                         ui.close();
                         self.view = *v;
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("3D thread detail").weak().small());
+                for dt in Detail::ALL {
+                    if ui.radio(self.detail == dt, dt.label()).clicked() {
+                        self.detail = dt;
+                        self.save_prefs();
+                        ui.close();
                     }
                 }
                 ui.separator();
@@ -8049,6 +8851,14 @@ impl App {
             }
         };
         ui.label(RichText::new(kind).color(t.text_weak));
+        if self.machine.is_some() {
+            ui.add_space(4.0);
+            let b = egui::Button::new(RichText::new("Turn stitches into objects").color(Color32::WHITE).strong()).fill(t.accent);
+            if ui.add(b).on_hover_text("Rebuild editable shapes, stitch types and angles from the stitches, as a new design").clicked() {
+                self.convert_machine();
+            }
+            ui.add_space(4.0);
+        }
         if self.selected.is_some() || self.tool.draws() || self.edit != Edit::None {
             self.props_selection(ui, now);
             ui.add_space(6.0);
@@ -8204,7 +9014,26 @@ impl App {
         pos.x = pos.x.clamp(canvas.left() + RULER + 6.0, (canvas.right() - w_guess - 6.0).max(canvas.left() + RULER + 6.0));
         let mut action: Option<&'static str> = None;
         let mut set_stitch: Option<StitchChoice> = None;
-        let cur = self.layers[li].opts.stitch;
+        let lid = self.layers[li].id;
+        let pieces = if self.pieces_layer == lid { self.sel_pieces.clone() } else { Vec::new() };
+        let piece_mode = !pieces.is_empty();
+        // in piece mode the type shown is the pieces' own (Auto = same as layer)
+        let cur = if piece_mode {
+            let own = |i: usize| self.layers[li].opts.parts.iter().find(|p| p.index == i).map(|p| p.stitch).unwrap_or(StitchChoice::Auto);
+            let first = own(pieces[0]);
+            if pieces.iter().all(|i| own(*i) == first) { first } else { StitchChoice::Auto }
+        } else {
+            self.layers[li].opts.stitch
+        };
+        let layer_type = self.layers[li].opts.stitch;
+        let others: Vec<(usize, String)> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(j, l)| *j != li && l.text.is_none() && !l.is_outline)
+            .map(|(j, l)| (j, l.name.clone()))
+            .collect();
+        let mut piece_act: Option<(&'static str, Option<usize>)> = None;
         let rgb = self.layers[li].custom.as_ref().map(|c| c.rgb).or(self.layers[li].shapes.first().map(|s| s.rgb)).unwrap_or([128, 128, 128]);
         egui::Area::new(egui::Id::new("task-bar"))
             .fixed_pos(pos)
@@ -8220,19 +9049,55 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             swatch(ui, rgb);
+                            if piece_mode {
+                                let n = pieces.len();
+                                ui.label(RichText::new(if n == 1 { format!("Piece {}", pieces[0] + 1) } else { format!("{n} pieces") }).strong())
+                                    .on_hover_text("Picked pieces of this layer. Shift-click to add or remove pieces; Esc goes back to the whole layer");
+                            }
+                            let name = |c: StitchChoice| if piece_mode && c == StitchChoice::Auto { format!("Same as layer · {}", layer_type.label().split(" (").next().unwrap_or("")) } else { c.label().to_string() };
                             egui::ComboBox::from_id_salt("tb-stitch")
-                                .width(132.0)
-                                .selected_text(cur.label())
+                                .width(if piece_mode { 170.0 } else { 132.0 })
+                                .selected_text(name(cur))
                                 .show_ui(ui, |ui| {
                                     for c in StitchChoice::ALL {
-                                        if ui.selectable_label(cur == c, c.label()).clicked() {
+                                        if ui.selectable_label(cur == c, name(c)).clicked() {
                                             set_stitch = Some(c);
                                         }
                                     }
                                 })
                                 .response
-                                .on_hover_text("Stitch type for this layer");
+                                .on_hover_text(if piece_mode { "Stitch type for the picked pieces" } else { "Stitch type for the whole layer" });
                             ui.separator();
+                            if piece_mode {
+                                let b = |ui: &mut egui::Ui, label: &str, tip: &str| ui.add(egui::Button::new(label).frame(false)).on_hover_text(tip).clicked();
+                                if b(ui, "New layer", "Group: move the picked pieces into a layer of their own (same thread), to name, order and stitch separately") {
+                                    piece_act = Some(("new", None));
+                                }
+                                ui.menu_button("Move to", |ui| {
+                                    ui.set_min_width(180.0);
+                                    if others.is_empty() {
+                                        ui.label(RichText::new("No other filled layers").weak());
+                                    }
+                                    for (j, nm) in &others {
+                                        if ui.button(nm).clicked() {
+                                            piece_act = Some(("into", Some(*j)));
+                                            ui.close();
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Move the picked pieces into another layer");
+                                if n_merge(&pieces) && b(ui, "Merge", "Join the picked pieces into one piece") {
+                                    piece_act = Some(("merge", None));
+                                }
+                                if b(ui, "🗑", "Delete the picked pieces") {
+                                    piece_act = Some(("del", None));
+                                }
+                                if b(ui, "Whole layer", "Back to the whole layer (Esc)") {
+                                    piece_act = Some(("clear", None));
+                                }
+                                return;
+                            }
                             let b = |ui: &mut egui::Ui, label: &str, tip: &str| ui.add(egui::Button::new(label).frame(false)).on_hover_text(tip).clicked();
                             if b(ui, "Shape", "Edit shape points") {
                                 action = Some("edit-shape");
@@ -8262,10 +9127,25 @@ impl App {
         if let Some(c) = set_stitch {
             if c != cur {
                 self.checkpoint(now);
-                self.layers[li].opts.stitch = c;
-                self.sync_links(li);
-                self.dirty = true;
+                if piece_mode {
+                    self.set_piece_stitch(li, c);
+                } else {
+                    self.layers[li].opts.stitch = c;
+                    self.sync_links(li);
+                    self.dirty = true;
+                }
             }
+        }
+        match piece_act {
+            Some(("new", _)) => self.move_pieces(li, None),
+            Some(("into", Some(t))) => self.move_pieces(li, Some(t)),
+            Some(("merge", _)) => self.merge_pieces(li),
+            Some(("del", _)) => self.delete_pieces(li),
+            Some(("clear", _)) => {
+                self.sel_pieces.clear();
+                self.focus_part = None;
+            }
+            _ => {}
         }
         if let Some(a) = action {
             self.layer_action(a, li);
@@ -8311,7 +9191,7 @@ impl App {
         }
         let mut open = true;
         egui::Window::new("About StitchForge").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(RichText::new("StitchForge 0.20").strong().size(16.0));
+            ui.label(RichText::new("StitchForge 0.25").strong().size(16.0));
             ui.label("Embroidery design, lettering, name drops and machine files.");
             ui.label(RichText::new("Written from scratch. Reads and writes DST, EXP and PES; SVG, PDF and pictures for art.").weak());
         });
@@ -8337,6 +9217,16 @@ impl App {
                 let key = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let on = on.iter().any(|k| *k == key);
                 self.libs.push(LoadedLib::from_library(key, lib, on));
+            }
+        }
+        // libraries that ship with StitchForge (a copy in the folder wins)
+        for (file, data) in thread::BUILT_IN {
+            if self.libs.iter().any(|l| l.key == *file) {
+                continue;
+            }
+            if let Ok(lib) = thread::parse_library(file, data, file) {
+                let on = on.iter().any(|k| k == file);
+                self.libs.push(LoadedLib::from_library(file.to_string(), lib, on));
             }
         }
         if !self.libs.iter().any(|l| l.on) {
@@ -8624,6 +9514,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
+        self.sync_pieces();
         CTX.with(|c| {
             if c.borrow().is_none() {
                 *c.borrow_mut() = Some(ctx.clone());
@@ -8718,6 +9609,10 @@ impl eframe::App for App {
         }
         let (cmd, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
         let pressed = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
+        #[cfg(not(target_arch = "wasm32"))]
+        if cmd && pressed(egui::Key::L) {
+            self.library.open = !self.library.open;
+        }
         if cmd && pressed(egui::Key::O) {
             self.guard(Pending::Open, ctx);
         }
@@ -8760,6 +9655,14 @@ impl eframe::App for App {
             if pressed(egui::Key::Space) && self.design.is_some() {
                 self.playing = !self.playing;
             }
+            if self.tab == Tab::Drops && self.machine.is_none() && self.selected.is_none() {
+                if pressed(egui::Key::ArrowLeft) || pressed(egui::Key::ArrowUp) {
+                    self.step_name(-1);
+                }
+                if pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowDown) {
+                    self.step_name(1);
+                }
+            }
             if let Some(li) = self.sel_idx().filter(|_| self.edit == Edit::None) {
                 let step = if shift { 5.0 } else { 0.5 };
                 let mut nudge = Pt::new(0.0, 0.0);
@@ -8800,7 +9703,13 @@ impl eframe::App for App {
                     self.layer_action("dup", li);
                 }
                 if pressed(egui::Key::Escape) {
-                    self.selected = None;
+                    // step out: part -> layer -> nothing
+                    if self.focus_part.is_some() || !self.sel_pieces.is_empty() {
+                        self.focus_part = None;
+                        self.sel_pieces.clear();
+                    } else {
+                        self.selected = None;
+                    }
                 }
             }
         }
@@ -8926,6 +9835,18 @@ impl eframe::App for App {
         self.confirm_window(ctx);
         self.keys_window(ctx);
         self.about_window(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let accent = self.tokens().accent;
+            match self.library.window(ctx, accent) {
+                Some(library::Action::Open(p)) => {
+                    self.library.open = false;
+                    self.guard(Pending::OpenPath(p), ctx);
+                }
+                Some(library::Action::Folder) => self.save_prefs(),
+                None => {}
+            }
+        }
     }
 }
 
@@ -8946,6 +9867,7 @@ fn stitch_shapes(
     clip: Rect,
     relief: f32,
     rope: Option<egui::TextureId>,
+    detail: Detail,
 ) -> Vec<EShape> {
     let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
     let w = (0.38 * zoom).max(1.0);
@@ -9009,8 +9931,12 @@ fn stitch_shapes(
             // brick-like texture from the staggered needle points).
             let light = Vec2::new(-0.45, -0.9).normalized(); // from the upper left
             let shadow_off = Vec2::new(0.22, 0.38) * w * relief;
-            let detailed = w >= 2.2;
-            let across: &[(f32, f32)] = if detailed {
+            let simple = detail == Detail::Simple && view == View::ThreeD;
+            let detailed = w >= 2.2 && detail == Detail::Realistic;
+            let across: &[(f32, f32)] = if simple {
+                // flat colour, a little lighter on the lit edge
+                &[(1.0, 0.07), (0.0, 0.0), (-1.0, -0.13)]
+            } else if detailed {
                 // (position across the strand, base shading) — lit edge first
                 &[(1.0, -0.1), (0.62, 0.06), (0.3, 0.05), (0.0, 0.0), (-0.35, -0.08), (-0.7, -0.2), (-1.0, -0.34)]
             } else {
@@ -9064,8 +9990,8 @@ fn stitch_shapes(
                     let cross = (dir.x * light.y - dir.y * light.x).abs();
                     let sheen = cross * cross;
                     let long = (len / (w * 3.0)).clamp(0.0, 1.0);
-                    let lift = (sheen - 0.5) * 0.14;
-                    let gloss = (0.03 + 0.15 * sheen) * (0.4 + 0.6 * long);
+                    let lift = if simple { 0.0 } else { (sheen - 0.5) * 0.14 };
+                    let gloss = if simple { 0.0 } else { (0.03 + 0.15 * sheen) * (0.4 + 0.6 * long) };
                     // stations along the stitch: (distance, width factor, darkening)
                     let tl = (len * 0.32).min(w * 0.9);
                     let st: [(f32, f32, f32); 6] = [
@@ -9093,8 +10019,10 @@ fn stitch_shapes(
                         let dk = [-0.3, -0.12, 0.0, 0.0, 0.0, 0.0, 0.0, -0.12, -0.3];
                         bevel_st = std::array::from_fn(|k| (ts[k], wf[k], dk[k] + bev(ts[k])));
                         &bevel_st
-                    } else if detailed {
+                    } else if detailed || (w >= 2.2 && !simple) {
                         &st
+                    } else if simple {
+                        &[(0.0, 0.85, -0.06), (len * 0.5, 1.0, 0.0), (len, 0.85, -0.06)]
                     } else {
                         &[(0.0, 0.6, -0.25), (len * 0.5, 1.0, 0.0), (len, 0.6, -0.25)]
                     };
@@ -9826,4 +10754,64 @@ pub mod web {
                 .await
         }
     }
+}
+
+/// How much thread detail the 3D view draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Detail {
+    /// Flat thread colour with a soft round-off: quick to read, quick to draw.
+    Simple,
+    /// Shaded strands with sheen, no fibre texture or shadows.
+    Medium,
+    /// Twisted-fibre texture, shadows and satin bevels.
+    Realistic,
+}
+
+impl Detail {
+    const ALL: [Detail; 3] = [Detail::Simple, Detail::Medium, Detail::Realistic];
+    fn label(self) -> &'static str {
+        match self {
+            Detail::Simple => "Simple",
+            Detail::Medium => "Medium",
+            Detail::Realistic => "Realistic",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Detail::Simple => "simple",
+            Detail::Medium => "medium",
+            Detail::Realistic => "realistic",
+        }
+    }
+    fn from_key(k: &str) -> Detail {
+        Detail::ALL.into_iter().find(|d| d.key() == k).unwrap_or(Detail::Realistic)
+    }
+}
+
+/// A piece's short name in the layers list: "hair 3" in layer "hair" → "3".
+fn piece_short(label: &str, layer: &str) -> String {
+    let base = label.split(" (").next().unwrap_or(label);
+    match base.strip_prefix(layer) {
+        Some(rest) if !rest.trim().is_empty() => format!("Piece {}", rest.trim()),
+        Some(_) => "Piece 1".to_string(),
+        None => base.to_string(),
+    }
+}
+
+/// A piece of a layer in design mm.
+struct LayerPiece {
+    shape: usize,
+    rings: Vec<stitchforge::geom::Ring>,
+    rule: FillRule,
+    line: bool,
+}
+
+/// A sewn object's piece number (from 0) from its label: "Black solid 3" → 2.
+fn piece_number(label: &str) -> usize {
+    let base = label.split(" (").next().unwrap_or(label);
+    base.rsplit(' ').next().and_then(|t| t.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1)
+}
+
+fn n_merge(p: &[usize]) -> bool {
+    p.len() >= 2
 }

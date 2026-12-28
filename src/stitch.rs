@@ -77,6 +77,8 @@ pub struct Planned {
     /// Appliqué: 0 = not appliqué, 1 = placement line, 2 = tack-down,
     /// 3 = cover stitch over the edge.
     pub applique_stage: u8,
+    /// Sewn as a running stitch because it is too thin for satin.
+    pub auto_run: bool,
 }
 
 /// Overlap left under an upper layer's edge so no fabric shows (mm).
@@ -159,6 +161,7 @@ pub fn plan(
     art: &Artwork,
     chart: &[Thread],
     profile: Profile,
+    design_weight: crate::thread::ThreadWeight,
     warnings: &mut Vec<String>,
 ) -> Vec<Planned> {
     let mut out = Vec::new();
@@ -192,6 +195,7 @@ pub fn plan(
                 opts: o.clone(),
                 puff_stage: 0,
                 applique_stage: 0,
+                auto_run: false,
             };
         match &s.kind {
             ShapeKind::Area {
@@ -289,6 +293,21 @@ pub fn plan(
                         continue;
                     }
                     let thickness = 2.0 * area / rings_perimeter(rings).max(1e-9);
+                    // Too thin for this thread to satin (a hairline, a fine
+                    // detail line in traced art): a running stitch down the
+                    // middle reads better than a satin that can't cover.
+                    let min_col = o.weight.unwrap_or(design_weight).min_column();
+                    if part_stitch == StitchChoice::Auto && !o.puff && thickness < min_col * 0.85 {
+                        let paths = centre_lines(rings, *rule);
+                        if !paths.is_empty() {
+                            let kind = if thickness >= 0.5 { StitchType::TripleRun } else { StitchType::Run };
+                            let pname = if many || o.part_base > 0 { format!("{name} {}", o.part_base + k + 1) } else { name.clone() };
+                            let mut q = mk(pname, kind, ShapeKind::Line { paths, width: thickness }, bbox, 0.0);
+                            q.auto_run = true;
+                            out.push(q);
+                            continue;
+                        }
+                    }
                     // Shapes without a clear long direction (squares, circles) get
                     // the standard 45° fill instead of an arbitrary slight tilt.
                     let pa = if elongation(rings) < 1.2 {
@@ -354,12 +373,15 @@ pub fn plan(
             }
             ShapeKind::Line { width, .. } => {
                 let width = &o.column_width.unwrap_or(*width);
+                // a stroke narrower than this thread can satin is sewn as a
+                // running stitch (triple run when it is still bold)
+                let min_col = o.weight.unwrap_or(design_weight).min_column().min(Limits::STROKE_SATIN_MIN);
                 let kind = match o.stitch {
                     StitchChoice::Satin => StitchType::SatinColumn,
                     StitchChoice::Run => StitchType::Run,
                     StitchChoice::TripleRun => StitchType::TripleRun,
-                    _ if *width >= Limits::STROKE_SATIN_MIN => StitchType::SatinColumn,
-                    _ if *width >= 0.6 => StitchType::TripleRun,
+                    _ if *width >= min_col => StitchType::SatinColumn,
+                    _ if *width >= 0.5 => StitchType::TripleRun,
                     _ => StitchType::Run,
                 };
                 if *width > Limits::SATIN_MAX && kind == StitchType::SatinColumn {
@@ -577,6 +599,8 @@ impl Planned {
                 Some(crate::applique::Cover::Bean) => "Appliqué bean",
                 _ => "Appliqué satin border",
             },
+            StitchType::Run if self.auto_run => "Run (too thin for satin)",
+            StitchType::TripleRun if self.auto_run => "Triple run (too thin for satin)",
             _ if self.puff_stage == 1 => "Puff contour",
             _ if self.puff_stage == 2 => "3D puff satin",
             StitchType::Satin if self.opts.angle_deg.is_none() && self.knockouts.is_empty() => {
@@ -3082,4 +3106,20 @@ fn order_paths(paths: &[Vec<Pt>], from: Pt) -> Vec<Vec<Pt>> {
         out.push(p);
     }
     out
+}
+
+/// Centre lines of a thin shape, as paths (tiny spurs dropped).
+fn centre_lines(rings: &[Ring], rule: FillRule) -> Vec<Vec<Pt>> {
+    let b = BBox::of(rings.iter().flatten());
+    let res = (b.width().max(b.height()) / 600.0).clamp(0.03, 0.08);
+    let field = Field::new(rings, rule, res);
+    let mut g = crate::skeleton::skeleton(&field);
+    collapse_short_links(&mut g, &field);
+    let len = |p: &Vec<Pt>| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+    let total: f64 = g.edges.iter().map(|e| len(&e.pts)).sum();
+    g.edges
+        .into_iter()
+        .map(|e| e.pts)
+        .filter(|p| p.len() >= 2 && (len(p) >= 0.8 || len(p) >= total * 0.5))
+        .collect()
 }

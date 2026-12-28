@@ -199,6 +199,9 @@ pub enum Fit {
     Condense,
     /// Shrink the whole name, keeping its proportions.
     Shrink,
+    /// Keep long names at full size and sew them in a run of their own
+    /// (a bigger hoop, a different spot, or a second look before sewing).
+    Separate,
 }
 
 /// The order names sew in.
@@ -246,6 +249,15 @@ pub struct DropSetup {
     pub group_column: Option<usize>,
     /// Start every group on a fresh drop so a drop never mixes groups.
     pub group_new_drop: bool,
+    /// Head count per run (keyed by the group value), for runs that go on a
+    /// different machine than the default head count.
+    pub run_heads: BTreeMap<String, usize>,
+    /// Centre every name on the name layer's spot, across and up-down.
+    pub center: bool,
+    /// Natural width (mm) of each name at the name layer's size, measured
+    /// by `measure`; used to separate long names. Not saved.
+    #[serde(skip)]
+    pub widths: BTreeMap<String, f64>,
 }
 
 impl Default for DropSetup {
@@ -270,8 +282,23 @@ impl Default for DropSetup {
             order: Order::AsListed,
             group_column: None,
             group_new_drop: true,
+            run_heads: BTreeMap::new(),
+            center: true,
+            widths: BTreeMap::new(),
         }
     }
+}
+
+/// One run: names that sew together on one garment and one machine.
+#[derive(Clone, Debug, Serialize)]
+pub struct RunInfo {
+    pub name: String,
+    pub group: String,
+    pub long: bool,
+    pub names: usize,
+    pub heads: usize,
+    pub first_drop: usize,
+    pub last_drop: usize,
 }
 
 /// One name in the run and where it sews.
@@ -296,6 +323,13 @@ pub struct Slot {
     /// is more than the head count).
     pub pass: usize,
     pub edited: bool,
+    /// Wider than the limit and kept at full size in a run of its own.
+    pub long: bool,
+    /// The run it sews in: its group, plus " · long names" for separated
+    /// long names. Empty when there is one run.
+    pub run: String,
+    /// Head count of its run.
+    pub heads: usize,
 }
 
 fn title_case(s: &str) -> String {
@@ -368,6 +402,9 @@ impl DropSetup {
                     head: 0,
                     pass: 0,
                     edited: false,
+                    long: false,
+                    run: String::new(),
+                    heads: 0,
                 });
             }
         }
@@ -387,8 +424,24 @@ impl DropSetup {
         for s in &mut out {
             s.duplicate = !s.text.trim().is_empty() && rows_by_name[&norm(&s.text)].len() > 1;
         }
-        // order: groups together (in the order they first appear), then the
-        // chosen order inside each group; ties keep the sheet order
+        // long names: kept full size in a run of their own
+        if let (Fit::Separate, Some(max)) = (self.fit, self.max_width_mm) {
+            for s in &mut out {
+                s.long = self.widths.get(&s.text).is_some_and(|w| *w > max + 1e-6);
+            }
+        }
+        for s in &mut out {
+            s.run = match (s.group.is_empty() || self.group_column.is_none(), s.long) {
+                (true, false) => String::new(),
+                (true, true) => "Long names".into(),
+                (false, false) => s.group.clone(),
+                (false, true) => format!("{} · long names", s.group),
+            };
+            s.heads = self.heads_for(&s.group);
+        }
+        // order: groups together (in the order they first appear), long
+        // names after the rest of their group, then the chosen order inside
+        // each; ties keep the sheet order
         let mut first_seen: Vec<String> = Vec::new();
         for s in &out {
             if !first_seen.contains(&s.group) {
@@ -406,6 +459,7 @@ impl DropSetup {
             let ga = first_seen.iter().position(|g| *g == a.group);
             let gb = first_seen.iter().position(|g| *g == b.group);
             ga.cmp(&gb)
+                .then(a.long.cmp(&b.long))
                 .then_with(|| match self.order {
                     Order::AsListed => std::cmp::Ordering::Equal,
                     Order::AToZ => norm(&a.text).cmp(&norm(&b.text)),
@@ -413,27 +467,151 @@ impl DropSetup {
                 })
                 .then(a.key.cmp(&b.key))
         });
+        // passes per drop (names per drop ÷ heads), so a run on another
+        // machine keeps the same number of rounds
+        let passes = per.div_ceil(heads).max(1);
         let mut drop = 0;
         let mut pos = 0;
+        let mut last_run: Option<String> = None;
         let mut last_group: Option<String> = None;
         for (k, s) in out.iter_mut().enumerate() {
-            let new_group = last_group.as_ref().map(|g| *g != s.group).unwrap_or(false);
-            if (pos == per) || (new_group && self.group_column.is_some() && self.group_new_drop && pos > 0) {
+            let h = s.heads.max(1);
+            let run_per = if self.run_heads.contains_key(&s.group) { h * passes } else { per };
+            let new_group = last_group.as_ref().is_some_and(|g| *g != s.group);
+            let new_run = last_run.as_ref().is_some_and(|r| *r != s.run);
+            let split = new_run && (s.long || last_run.as_ref().is_some_and(|r| r.ends_with("long names")) || (new_group && self.group_column.is_some() && self.group_new_drop));
+            if pos > 0 && (pos >= run_per || split) {
                 drop += 1;
                 pos = 0;
             }
+            last_run = Some(s.run.clone());
             last_group = Some(s.group.clone());
             s.index = k;
             s.pos = pos;
             s.drop = drop;
-            s.head = pos % heads + 1;
-            s.pass = pos / heads + 1;
+            s.head = pos % h + 1;
+            s.pass = pos / h + 1;
             pos += 1;
         }
         out
     }
 
+    /// Head count for a group's run.
+    pub fn heads_for(&self, group: &str) -> usize {
+        self.run_heads.get(group).copied().unwrap_or(self.heads).max(1)
+    }
+
+    /// Measure every name's natural width at the name layer's size, so long
+    /// names can be told apart. Cheap to call again: known names are kept.
+    pub fn measure(&mut self, layers: &[Layer], opt: &usvg::Options) {
+        let Some(template) = self.name_layer.and_then(|id| layers.iter().find(|l| l.id == id)) else {
+            return;
+        };
+        let Some(spec0) = template.text.clone() else { return };
+        // a different font, size or spacing invalidates every width
+        let sig = format!("\u{0}{}|{}|{}|{}|{}|{}", spec0.font, spec0.height_mm, spec0.letter_spacing, spec0.word_spacing, template.sx, template.sy);
+        if !self.widths.contains_key(&sig) {
+            self.widths.clear();
+            self.widths.insert(sig, 0.0);
+        }
+        let texts: Vec<String> = {
+            let saved = self.fit;
+            self.fit = Fit::Condense; // plain list, no separation needed here
+            let v = self.names().into_iter().map(|s| s.text).collect();
+            self.fit = saved;
+            v
+        };
+        for t in texts {
+            if self.widths.contains_key(&t) {
+                continue;
+            }
+            let mut l = template.clone();
+            let mut spec = spec0.clone();
+            spec.text = t.clone();
+            if let Ok(shapes) = text_shapes(opt, &spec) {
+                l.shapes = shapes;
+                self.widths.insert(t, layer_width(&l));
+            }
+        }
+    }
+
+    /// The runs in sewing order, with their size.
+    pub fn runs(&self, slots: &[Slot]) -> Vec<RunInfo> {
+        let mut out: Vec<RunInfo> = Vec::new();
+        for s in slots {
+            match out.last_mut() {
+                Some(r) if r.name == s.run => {
+                    r.names += 1;
+                    r.last_drop = s.drop;
+                }
+                _ => out.push(RunInfo {
+                    name: s.run.clone(),
+                    group: s.group.clone(),
+                    long: s.long,
+                    names: 1,
+                    heads: s.heads,
+                    first_drop: s.drop,
+                    last_drop: s.drop,
+                }),
+            }
+        }
+        out
+    }
+
+    /// The run in plain words, for the panel and the run sheet.
+    pub fn summary(&self, slots: &[Slot]) -> Vec<String> {
+        let runs = self.runs(slots);
+        let mut v = Vec::new();
+        if slots.is_empty() {
+            return v;
+        }
+        let drops = slots.last().map(|s| s.drop + 1).unwrap_or(0);
+        v.push(format!(
+            "{} name{} · {} run{} · {} drop file{}",
+            slots.len(),
+            if slots.len() == 1 { "" } else { "s" },
+            runs.len(),
+            if runs.len() == 1 { "" } else { "s" },
+            drops,
+            if drops == 1 { "" } else { "s" }
+        ));
+        for r in &runs {
+            let n = r.last_drop - r.first_drop + 1;
+            v.push(format!(
+                "{}: {} name{} on a {}-head machine → {} drop{}",
+                if r.name.is_empty() { "All names".to_string() } else { r.name.clone() },
+                r.names,
+                if r.names == 1 { "" } else { "s" },
+                r.heads,
+                n,
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        let long: Vec<&RunInfo> = runs.iter().filter(|r| r.long).collect();
+        if !long.is_empty() {
+            let n: usize = long.iter().map(|r| r.names).sum();
+            let max = self.max_width_mm.unwrap_or(0.0) / 25.4;
+            if long.len() > 1 {
+                let groups: Vec<String> = long.iter().map(|r| if r.group.is_empty() { "(blank)".into() } else { r.group.clone() }).collect();
+                v.push(format!(
+                    "{n} long names (wider than {max:.2} in) are on different garments ({}), so they need {} separate runs: they can't share one machine run.",
+                    groups.join(", "),
+                    long.len()
+                ));
+            } else {
+                v.push(format!(
+                    "{n} long name{} (wider than {max:.2} in) kept full size in {} run of {}.",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "a" } else { "one" },
+                    if n == 1 { "its own" } else { "their own" }
+                ));
+            }
+        }
+        v
+    }
+
     pub fn drop_count(&self) -> usize {
+        // (with long names separated, call `measure` first)
         self.names().last().map(|s| s.drop + 1).unwrap_or(0)
     }
 
@@ -471,7 +649,9 @@ pub fn drop_layers(
     opt: &usvg::Options,
     drop: usize,
 ) -> Result<(Vec<Layer>, usize, Vec<Slot>), String> {
-    let s = &project.drops;
+    let mut measured = project.drops.clone();
+    measured.measure(&project.layers, opt);
+    let s = &measured;
     if let Some(p) = s.problem(&project.layers) {
         return Err(p);
     }
@@ -508,7 +688,12 @@ pub fn drop_layers(
         l.text = Some(spec);
         l.opts.stop = Some(true); // every name gets its own stop
         l.opts.overlay = true; // names never cut holes in the logo or each other
-        fit_name(&mut l, s);
+        if !slot.long {
+            fit_name(&mut l, s);
+        }
+        if s.center {
+            center_on(&mut l, template);
+        }
         let pass = if slot.pass > 1 {
             format!(", pass {}", slot.pass)
         } else {
@@ -524,6 +709,15 @@ pub fn drop_layers(
         layers.push(l);
     }
     Ok((layers, n_logo, slots))
+}
+
+/// Move a name so its middle sits on the middle of the name layer's spot.
+pub fn center_on(l: &mut Layer, template: &Layer) {
+    let (a, b) = (l.bbox(), template.bbox());
+    if a.is_valid() && b.is_valid() {
+        let d = b.center().sub(a.center());
+        l.offset = l.offset.add(d);
+    }
 }
 
 /// How a name came out after fitting it to the width limit.
@@ -546,7 +740,7 @@ pub fn fit_name(l: &mut Layer, s: &DropSetup) -> FitInfo {
         if w > max && w > 0.0 {
             let k = max / w;
             match s.fit {
-                Fit::Shrink => {
+                Fit::Shrink | Fit::Separate => {
                     l.sx *= k;
                     l.sy *= k;
                 }
@@ -575,7 +769,9 @@ pub fn fit_name(l: &mut Layer, s: &DropSetup) -> FitInfo {
 /// Fit report for every name (sheet order kept in `Slot::index`), so the
 /// list can flag names that get narrowed, shrunk or end up too small.
 pub fn fit_report(project: &Project, opt: &usvg::Options) -> Vec<(usize, FitInfo)> {
-    let s = &project.drops;
+    let mut measured = project.drops.clone();
+    measured.measure(&project.layers, opt);
+    let s = &measured;
     let Some(template) = s.name_layer.and_then(|id| project.layers.iter().find(|l| l.id == id)) else {
         return vec![];
     };
@@ -584,17 +780,21 @@ pub fn fit_report(project: &Project, opt: &usvg::Options) -> Vec<(usize, FitInfo
     let mut out = Vec::new();
     for slot in s.names() {
         let info = match cache.get(&slot.text) {
-            Some(i) => *i,
-            None => {
+            Some(i) if !slot.long => *i,
+            _ => {
                 let mut l = template.clone();
                 let mut spec = spec0.clone();
                 spec.text = slot.text.clone();
                 let Ok(shapes) = text_shapes(opt, &spec) else { continue };
                 l.shapes = shapes;
                 l.text = Some(spec);
-                let i = fit_name(&mut l, s);
-                cache.insert(slot.text.clone(), i);
-                i
+                if slot.long {
+                    FitInfo { width_mm: layer_width(&l), height_mm: spec0.height_mm * l.sy.abs(), sx: 1.0, sy: 1.0 }
+                } else {
+                    let i = fit_name(&mut l, s);
+                    cache.insert(slot.text.clone(), i);
+                    i
+                }
             }
         };
         out.push((slot.index, info));
@@ -711,13 +911,37 @@ pub fn export_drops(
     generated: &str,
 ) -> Result<DropExport, String> {
     crate::vfs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let n = project.drops.drop_count();
+    let mut setup = project.drops.clone();
+    setup.measure(&project.layers, opt);
+    let all = setup.names();
+    let runs = setup.runs(&all);
+    let n = all.last().map(|s| s.drop + 1).unwrap_or(0);
     let mut files = Vec::new();
+    let mut last_run: Option<String> = None;
     let mut html_drops = String::new();
     let mut csv = String::from("drop,file,stop,thread,sews,heads,spreadsheet_row\n");
     for drop in 0..n {
-        let (d, n_logo, slots) = build_drop(project, opt, drop)?;
-        let base = &d.name;
+        let (mut d, n_logo, slots) = build_drop(project, opt, drop)?;
+        let run = slots.first().map(|s| s.run.clone()).unwrap_or_default();
+        let info = runs.iter().find(|r| r.name == run && (r.first_drop..=r.last_drop).contains(&drop));
+        let (k, of) = info.map(|r| (drop - r.first_drop + 1, r.last_drop - r.first_drop + 1)).unwrap_or((drop + 1, n));
+        if runs.len() > 1 {
+            d.name = format!("{}-{}-drop{k}", project.name, slug(&run));
+        }
+        let base = &d.name.clone();
+        if last_run.as_ref() != Some(&run) {
+            if let Some(r) = info {
+                html_drops.push_str(&format!(
+                    "<h2 class='run'>{} <span>{} names · {}-head machine · {} drop{}</span></h2>",
+                    esc(if r.name.is_empty() { "All names" } else { &r.name }),
+                    r.names,
+                    r.heads,
+                    of,
+                    if of == 1 { "" } else { "s" }
+                ));
+            }
+            last_run = Some(run.clone());
+        }
         for f in fmts {
             let p = dir.join(format!("{base}.{}", f.ext()));
             crate::vfs::write(&p, formats::write(&d, *f))
@@ -760,14 +984,14 @@ pub fn export_drops(
                 row
             ));
         }
-        let group = slots.first().map(|s| s.group.clone()).filter(|g| !g.is_empty() && slots.iter().all(|s| s.group == *g));
-        let group = group.map(|g| format!(" · {}", esc(&g))).unwrap_or_default();
+        let label = if run.is_empty() { String::new() } else { format!(" · {}", esc(&run)) };
         html_drops.push_str(&format!(
-            "<section><h2>Drop {} of {}{group} <span>{} · {} names · {} stitches · ~{:.0} min</span></h2>\
+            "<section><h2>Drop {k} of {of}{label} <span>{} · {} names · {} stitches · ~{:.0} min</span></h2>\
              <table><thead><tr><th class='n'>Stop</th><th>Thread</th><th>Sews</th><th>Heads running</th><th class='n'>Sheet row</th></tr></thead><tbody>{rows}</tbody></table></section>",
-            drop + 1, n, esc(&file), slots.len(), d.stats.stitches, d.stats.run_minutes
+            esc(&file), slots.len(), d.stats.stitches, d.stats.run_minutes
         ));
     }
+    let summary: String = setup.summary(&all).iter().map(|l| format!("<li>{}</li>", esc(l))).collect();
     let job = &project.job;
     let title = if job.job.is_empty() {
         project.name.clone()
@@ -783,15 +1007,14 @@ pub fn export_drops(
     let html = format!(
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>{} · Name drops</title>{DROP_CSS}</head><body><main>\
          <header><div><p class='eyebrow'>Name drop run sheet</p><h1>{}</h1></div><button onclick='window.print()'>Print</button></header>\
-         <p class='meta'>{} names from {} · {} heads · {} names per drop · {} drop file(s){}</p>\
+         <p class='meta'>{} names from {} · {} drop file(s){}</p>\
+         <ul class='sum'>{summary}</ul>\
          <p class='how'>At each <b>name</b> stop, turn on <b>only</b> the head listed, then start. Logo stops run on all heads.</p>\
          {html_drops}<footer>Generated {generated} by StitchForge</footer></main></body></html>",
         esc(&title),
         esc(&title),
-        project.drops.names().len(),
+        all.len(),
         esc(&src),
-        project.drops.heads,
-        project.drops.per_drop,
         n,
         if project.drops.logo_every_drop {
             " · logo in every drop"
@@ -804,6 +1027,17 @@ pub fn export_drops(
     let csv_path = dir.join(format!("{}-name-drops.csv", project.name));
     crate::vfs::write(&csv_path, csv).map_err(|e| format!("{}: {e}", csv_path.display()))?;
     Ok(DropExport { files, sheet })
+}
+
+/// A run name as part of a file name.
+fn slug(s: &str) -> String {
+    let t: String = s
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let t = t.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if t.is_empty() { "names".into() } else { t }
 }
 
 fn esc(s: &str) -> String {
@@ -833,7 +1067,7 @@ header{display:flex;justify-content:space-between;align-items:flex-start;border-
 .eyebrow{margin:0;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#6b6a65}h1{margin:2px 0 0;font-size:22px}
 button{font:inherit;padding:8px 16px;border:1px solid #1d1d1b;background:#1d1d1b;color:#fff;border-radius:6px;cursor:pointer}
 .meta{color:#6b6a65;margin:12px 0 4px}.how{background:#fff6e5;border-left:4px solid #9a5b00;padding:8px 12px;border-radius:4px}
-h2{font-size:16px;margin:22px 0 8px}h2 span{font-weight:400;color:#6b6a65;font-size:13px;margin-left:8px}
+h2{font-size:16px;margin:22px 0 8px}h2.run{font-size:20px;margin-top:30px;padding-top:12px;border-top:2px solid #1d1d1b}.sum{margin:6px 0 10px;padding-left:20px}.sum li{margin:2px 0}h2 span{font-weight:400;color:#6b6a65;font-size:13px;margin-left:8px}
 table{width:100%;border-collapse:collapse}th{font-size:11px;text-align:left;color:#6b6a65;border-bottom:1.5px solid #1d1d1b;padding:6px 8px}
 td{padding:6px 8px;border-bottom:1px solid #d9d6cf}.n{text-align:right;font-variant-numeric:tabular-nums}
 section{break-inside:avoid}footer{margin-top:22px;font-size:11px;color:#6b6a65;border-top:1px solid #d9d6cf;padding-top:8px}
@@ -1009,6 +1243,56 @@ mod tests {
         p.drops.fit = Fit::Shrink;
         let r = fit_report(&p, &opt);
         assert!((r[1].1.sx - r[1].1.sy).abs() < 1e-9);
+    }
+
+    #[test]
+    fn runs_by_garment_with_their_own_heads_and_long_names_apart() {
+        let (opt, _) = crate::import::font_options(None).unwrap();
+        let spec = TextSpec { text: "Name".into(), font: "DejaVu Sans".into(), height_mm: 8.0, rgb: [0, 0, 0], ..Default::default() };
+        let mut name = Layer::new(2, "Name".into(), text_shapes(&opt, &spec).unwrap(), false);
+        name.text = Some(spec);
+        let mut p = Project::new("team", vec![name]);
+        // 7 dark (one long), 5 light (one long)
+        let mut raw = vec![vec!["Name".to_string(), "Garment".to_string()]];
+        for n in ["Al", "Bo", "Cy", "Di", "Ed", "Flo", "Maximiliana Featherstonehaugh"] {
+            raw.push(vec![n.into(), "Dark".into()]);
+        }
+        for n in ["Gus", "Hal", "Bartholomew Wolfeschlegelstein", "Ivy", "Jo"] {
+            raw.push(vec![n.into(), "Light".into()]);
+        }
+        p.drops = DropSetup {
+            table: Some(Table { source: "t.csv".into(), raw }),
+            columns: vec![0],
+            group_column: Some(1),
+            heads: 6,
+            per_drop: 6,
+            name_layer: Some(2),
+            max_width_mm: Some(40.0),
+            fit: Fit::Separate,
+            ..Default::default()
+        };
+        p.drops.run_heads.insert("Light".into(), 4);
+        p.drops.measure(&p.layers, &opt);
+        let slots = p.drops.names();
+        let runs = p.drops.runs(&slots);
+        let names: Vec<(&str, usize, usize)> = runs.iter().map(|r| (r.name.as_str(), r.names, r.heads)).collect();
+        assert_eq!(names, vec![("Dark", 6, 6), ("Dark · long names", 1, 6), ("Light", 4, 4), ("Light · long names", 1, 4)]);
+        // each run starts its own drop; the light run uses 4 heads
+        assert_eq!(slots.iter().map(|s| s.drop).max(), Some(3));
+        assert!(slots.iter().filter(|s| s.run == "Light").all(|s| s.head <= 4));
+        let sum = p.drops.summary(&slots).join("\n");
+        assert!(sum.contains("2 separate runs"), "{sum}");
+        // long names keep full size; others are fitted
+        let r = fit_report(&p, &opt);
+        let long = slots.iter().find(|s| s.long).unwrap().index;
+        assert_eq!(r.iter().find(|x| x.0 == long).unwrap().1.sx, 1.0);
+        // names are centred on the name layer's spot
+        let (layers, n_logo, _) = drop_layers(&p, &opt, 0).unwrap();
+        let c0 = p.layers[0].bbox().center();
+        for l in &layers[n_logo..] {
+            let c = l.bbox().center();
+            assert!((c.x - c0.x).abs() < 0.01 && (c.y - c0.y).abs() < 0.01, "{} off centre", l.name);
+        }
     }
 
     #[test]
