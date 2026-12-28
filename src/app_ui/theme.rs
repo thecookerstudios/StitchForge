@@ -176,6 +176,10 @@ pub struct Prefs {
     pub keys: String,
     /// Thread libraries switched on (file names, or "generic").
     pub libs: Vec<String>,
+    /// The Design library folder.
+    pub library: String,
+    /// How much thread detail the 3D view draws: simple, medium or realistic.
+    pub detail: String,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,7 +191,7 @@ fn prefs_path() -> std::path::PathBuf {
 }
 
 pub fn load_prefs() -> Prefs {
-    let mut p = Prefs { theme: ThemeKind::Dark, workspace: "design".into(), keys: "classic".into(), libs: Vec::new() };
+    let mut p = Prefs { theme: ThemeKind::Dark, workspace: "design".into(), keys: "classic".into(), libs: Vec::new(), library: String::new(), detail: "realistic".into() };
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok(s) = std::fs::read_to_string(prefs_path()) {
         for line in s.lines() {
@@ -196,6 +200,8 @@ pub fn load_prefs() -> Prefs {
                     "theme" => p.theme = ThemeKind::from_key(v).unwrap_or(p.theme),
                     "workspace" => p.workspace = v.trim().to_string(),
                     "keys" => p.keys = v.trim().to_string(),
+                    "library" => p.library = v.trim().to_string(),
+                    "detail" => p.detail = v.trim().to_string(),
                     "libs" => p.libs = v.split('|').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
                     _ => {}
                 }
@@ -212,7 +218,7 @@ pub fn save_prefs(p: &Prefs) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, format!("theme={}\nworkspace={}\nkeys={}\nlibs={}\n", p.theme.key(), p.workspace, p.keys, p.libs.join("|")));
+        let _ = std::fs::write(path, format!("theme={}\nworkspace={}\nkeys={}\nlibs={}\nlibrary={}\ndetail={}\n", p.theme.key(), p.workspace, p.keys, p.libs.join("|"), p.library, p.detail));
     }
     #[cfg(target_arch = "wasm32")]
     let _ = p;

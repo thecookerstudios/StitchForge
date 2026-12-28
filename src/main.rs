@@ -21,6 +21,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Catalogue a folder of stitch files (and subfolders): thumbnails,
+    /// sizes, stitch counts and colours, a searchable HTML contact sheet and
+    /// a CSV. Rescans only read changed files. EMB files are listed and
+    /// matched to a stitch copy with the same name, but not read.
+    Library {
+        /// The folder holding the designs
+        folder: PathBuf,
+    },
     /// Convert artwork to stitches: SVG, PDF/AI, or a picture (PNG/JPG, auto-traced)
     Convert {
         /// Input file (SVG, PDF, AI, PNG, JPG…)
@@ -94,6 +102,15 @@ enum Command {
         /// Quantity column (letter or header): a name with Qty 3 sews 3 times
         #[arg(long)]
         qty: Option<String>,
+        /// Column that splits names into runs, e.g. garment colour (letter or header)
+        #[arg(long)]
+        group: Option<String>,
+        /// Heads for a run that goes on another machine: "Light=4,Dark=6"
+        #[arg(long)]
+        run_heads: Option<String>,
+        /// Names wider than the limit: narrow, shrink, or separate (full size, own run)
+        #[arg(long, default_value = "narrow")]
+        long: String,
         /// Machine formats, comma separated
         #[arg(long, default_value = "dst")]
         formats: String,
@@ -134,8 +151,27 @@ enum Command {
     },
     /// List installed font families
     Fonts,
-    /// Read a stitch file (DST, PES, PEC, EXP, JEF, TAP) and report what is in it
+    /// Read a stitch file (DST, PES, PEC, EXP, JEF, TAP) and report what is in it;
+    /// for an EMB, list what its container holds
     Inspect { file: PathBuf },
+    /// Compare StitchForge's translation of an artwork with a professionally
+    /// digitized stitch file of the same art: coverage, stitch direction,
+    /// stitches, trims and stops, with an overlay picture (HTML report)
+    Compare {
+        /// The artwork (SVG, PDF, image) — or a stitch file to compare as is
+        art: PathBuf,
+        /// The digitizer's stitch file (DST, PES, EXP, JEF…)
+        pro: PathBuf,
+        /// Fabric recipe for our translation
+        #[arg(long, default_value = "pique")]
+        fabric: String,
+        /// Thread weight for our translation
+        #[arg(long, default_value = "40")]
+        weight: String,
+        /// Output folder
+        #[arg(long, short, default_value = "compare")]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -213,6 +249,7 @@ struct OutputArgs {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.cmd {
+        Command::Library { folder } => library(&folder),
         Command::Convert { input, out } => {
             let name = out.name.clone().unwrap_or_else(|| stem(&input));
             let w = out.width_mm.or(out.width_in.map(|v| v * 25.4));
@@ -269,6 +306,9 @@ fn main() {
             name_layer,
             max_width_in,
             qty,
+            group,
+            run_heads,
+            long,
             formats,
             out_dir,
         } => run_drops(
@@ -282,6 +322,7 @@ fn main() {
             name_layer,
             max_width_in,
             qty,
+            (group, run_heads, &long),
             &formats,
             &out_dir,
         ),
@@ -304,6 +345,7 @@ fn main() {
             Ok(())
         }
         Command::Inspect { file } => inspect(&file),
+        Command::Compare { art, pro, fabric, weight, out_dir } => compare_cmd(&art, &pro, &fabric, &weight, &out_dir),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -676,6 +718,14 @@ fn print_human(d: &design::Design, base: &str, dir: &std::path::Path) {
 
 fn inspect(file: &PathBuf) -> Result<(), String> {
     use stitchforge::design::Cmd;
+    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("emb")) {
+        let info = stitchforge::emb::probe(file)?;
+        println!("{} (EMB container; stitch data is not read yet)", file.display());
+        for l in info.lines() {
+            println!("{l}");
+        }
+        return Ok(());
+    }
     let f = stitchforge::formats::read_file(file)?;
     let (mut st, mut jumps, mut trims) = (0, 0, 0);
     let (mut minx, mut maxx, mut miny, mut maxy) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
@@ -720,6 +770,7 @@ fn run_drops(
     name_layer: Option<String>,
     max_width_in: Option<f64>,
     qty: Option<String>,
+    (group, run_heads, long): (Option<String>, Option<String>, &str),
     formats: &str,
     out_dir: &std::path::Path,
 ) -> Result<(), String> {
@@ -744,6 +795,7 @@ fn run_drops(
         cols.push(find_col(c)?);
     }
     let qty_col = qty.as_deref().map(|q| find_col(q.trim())).transpose()?;
+    let group_col = group.as_deref().map(|q| find_col(q.trim())).transpose()?;
     let first_row_headers = cols.iter().all(|c| {
         table.raw[0]
             .get(*c)
@@ -780,6 +832,17 @@ fn run_drops(
         .collect();
     s.max_width_mm = max_width_in.map(|w| w * 25.4);
     s.qty_column = qty_col;
+    s.group_column = group_col;
+    s.fit = match long {
+        "shrink" => drops::Fit::Shrink,
+        "separate" => drops::Fit::Separate,
+        _ => drops::Fit::Condense,
+    };
+    for kv in run_heads.as_deref().unwrap_or("").split(',').filter(|k| !k.trim().is_empty()) {
+        let (k, v) = kv.split_once('=').ok_or(format!("--run-heads: '{kv}' should be Name=heads"))?;
+        let h: usize = v.trim().parse().map_err(|_| format!("--run-heads: '{v}' is not a number"))?;
+        s.run_heads.insert(k.trim().to_string(), h.max(1));
+    }
     let fmts: Vec<stitchforge::formats::Format> = formats
         .split(',')
         .map(|f| {
@@ -789,14 +852,11 @@ fn run_drops(
     let (opt, _) = import::font_options(None)?;
     let generated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
     let ex = drops::export_drops(&p, &opt, out_dir, &fmts, &generated)?;
-    println!(
-        "{} names · {} drop file(s) · {} heads · {} per drop -> {}",
-        p.drops.names().len(),
-        p.drops.drop_count(),
-        p.drops.heads,
-        p.drops.per_drop,
-        ex.sheet.display()
-    );
+    p.drops.measure(&p.layers, &opt);
+    for l in p.drops.summary(&p.drops.names()) {
+        println!("{l}");
+    }
+    println!("-> {}", ex.sheet.display());
     Ok(())
 }
 
@@ -836,4 +896,112 @@ fn slug(t: &str) -> String {
     } else {
         s.chars().take(40).collect()
     }
+}
+
+fn library(folder: &std::path::Path) -> Result<(), String> {
+    use stitchforge::catalog;
+    use std::sync::atomic::Ordering;
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    let t = std::time::Instant::now();
+    let progress = std::sync::Arc::new(catalog::Progress::default());
+    let p2 = progress.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = done.clone();
+    let ticker = std::thread::spawn(move || {
+        while !d2.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            eprint!("\r{} found, {} read   ", p2.found.load(Ordering::Relaxed), p2.done.load(Ordering::Relaxed));
+        }
+    });
+    let cat = catalog::scan(folder, &progress);
+    done.store(true, Ordering::Relaxed);
+    let _ = ticker.join();
+    eprintln!();
+    let cat = cat?;
+    let dir = catalog::Catalog::dir(folder);
+    let html = dir.join("catalogue.html");
+    std::fs::write(&html, catalog::to_html(&cat)).map_err(|e| e.to_string())?;
+    let csv = dir.join("catalogue.csv");
+    std::fs::write(&csv, catalog::to_csv(&cat)).map_err(|e| e.to_string())?;
+    let s = cat.summary();
+    println!("{} designs in {:.1}s", cat.entries.len(), t.elapsed().as_secs_f64());
+    for (f, n) in &s.by_format {
+        println!("  {f:<4} {n}");
+    }
+    if s.unreadable > 0 {
+        println!("  {} stitch files could not be read (see the CSV)", s.unreadable);
+    }
+    if s.emb_files > 0 {
+        println!(
+            "  {} EMB files: {} have a stitch copy with the same name, {} still need one exported",
+            s.emb_files,
+            s.emb_with_twin,
+            s.emb_files - s.emb_with_twin
+        );
+    }
+    println!("Contact sheet: {}", html.display());
+    println!("Spreadsheet:   {}", csv.display());
+    Ok(())
+}
+
+fn compare_cmd(art: &PathBuf, pro: &PathBuf, fabric: &str, weight: &str, out: &PathBuf) -> Result<(), String> {
+    use stitchforge::{compare, formats};
+    let chart = thread::generic_chart();
+    let mut recipe = settings::recipe(fabric).ok_or(format!("unknown fabric '{fabric}'"))?;
+    recipe.weight = thread::ThreadWeight::parse(weight).ok_or(format!("unknown thread weight '{weight}'"))?;
+    let machine_design = |path: &PathBuf| -> Result<design::Design, String> {
+        let f = formats::read_file(path)?;
+        let threads: Vec<thread::Thread> = f
+            .stop_colors
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match c {
+                Some(rgb) => chart[thread::nearest(&chart, *rgb).0].clone(),
+                None => chart[(i * 7 + 3) % chart.len()].clone(),
+            })
+            .collect();
+        design::from_machine(&stem(path), f.cmds, &threads, Profile::Flat, &recipe)
+    };
+    let pro_d = machine_design(pro)?;
+    let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ours_d = if formats::READ_EXTS.contains(&ext.as_str()) {
+        machine_design(art)?
+    } else {
+        // our translation, sized to the pro file's width
+        let mut a = import::load_file(&art.to_string_lossy(), Some(pro_d.bbox.width()))?;
+        import::fit(&mut a, Some(pro_d.bbox.width()), None);
+        design::build(&stem(art), &a, &chart, &recipe, Profile::Flat)?
+    };
+    let (rep, img, w, h) = compare::compare(&ours_d.cmds, &pro_d.cmds, true);
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let overlay = image::RgbaImage::from_raw(w as u32, h as u32, img).ok_or("overlay image")?;
+    overlay.save(out.join("overlay.png")).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("ours.png"), sheet::preview_png(&ours_d, 8.0, &recipe.name)?).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("pro.png"), sheet::preview_png(&pro_d, 8.0, &recipe.name)?).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("report.json"), serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;");
+    let lines: String = rep.lines().iter().map(|l| format!("<li>{}</li>", esc(l))).collect();
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><title>Compare: {name}</title>\
+<style>body{{font:14px system-ui,sans-serif;margin:24px;color:#222}}h1{{font-size:20px}}\
+.row{{display:flex;gap:16px;flex-wrap:wrap}}figure{{margin:0;flex:1;min-width:260px}}\
+img{{max-width:100%;border:1px solid #ddd;background:#fff}}figcaption{{color:#666;margin-top:4px}}\
+.key span{{display:inline-block;width:12px;height:12px;margin:0 4px 0 12px;vertical-align:-1px}}</style>\
+<h1>{name}: StitchForge vs digitized file</h1><ul>{lines}</ul>\
+<div class=row><figure><img src=ours.png><figcaption>StitchForge ({ours})</figcaption></figure>\
+<figure><img src=pro.png><figcaption>Digitized ({prof})</figcaption></figure>\
+<figure><img src=overlay.png><figcaption class=key>Overlay:<span style=background:#aaaaaa></span>both, same direction<span style=background:#e62828></span>both, stitches run another way\
+<span style=background:#286ee6></span>digitized only<span style=background:#f08c1e></span>StitchForge only</figcaption></figure></div>",
+        name = esc(&stem(art)),
+        ours = esc(&art.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
+        prof = esc(&pro.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
+    );
+    std::fs::write(out.join("compare.html"), html).map_err(|e| e.to_string())?;
+    for l in rep.lines() {
+        println!("{l}");
+    }
+    println!("-> {}", out.join("compare.html").display());
+    Ok(())
 }

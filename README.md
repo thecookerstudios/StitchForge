@@ -1,4 +1,4 @@
-# StitchForge v0.20 — embroidery app
+# StitchForge v0.25 — embroidery app
 
 Vector art, PDFs, pictures (PNG/JPG, even mockup photos) and any-font text
 in; machine-ready DST, PES, PEC, EXP, JEF, VP3, XXX, U01 or TAP, a printable operator
@@ -9,8 +9,110 @@ Built clean-room from the StitchForge spec, public format documentation
 and general embroidery practice. No Wilcom or Pulse code, files, fonts or
 screens were used or examined.
 
+## What's new in v0.25: lay out the pieces first
+
+- **Stitch type follows what's picked.** With pieces picked, the type in the
+  task bar sets those pieces' own type; with none picked it sets the whole
+  layer. When some pieces keep their own type, the layer's Stitching section
+  says so and offers "Use the layer type for all".
+- **Tracing opens in the Vector view**, so the logo is laid out as pieces
+  before any stitch tweaking.
+- **Pieces you can pick, cut and group.** Click a selected layer again (or
+  Alt/Option-click) to pick the piece under the pointer; Shift-click to add or
+  remove more. The task bar then offers **New layer** (group the pieces into a
+  layer of their own), **Move to** (into another layer), **Merge**, delete, and
+  the pieces' stitch type. With pieces picked, the **Knife** cuts only those
+  pieces and keeps the halves in the layer, picked and ready to group.
+- **Tracing keeps separate pieces separate.** Details sitting inside a large
+  area of another colour (dots on a ball, a figure against the sky) are no
+  longer swallowed into one big piece sewn under that colour; only small
+  holes and narrow bands are still filled underneath. Hairline slivers left
+  between bands and solids, and crumbs left by the Knife, are dropped.
+
+## v0.24: name drops by run
+
+- **Runs by garment and machine.** "Split into runs by" picks a column (garment
+  colour, size, team). Each run gets its own drops and can go on a machine with
+  a different head count (for example 21 names on dark shirts on a 6-head, 13 on
+  light shirts on a 4-head).
+- **Long names, your call.** With a width limit set, names that are wider can be
+  narrowed then shrunk, shrunk, or **kept full size in a run of their own**. When
+  the long names are on different garments, the summary says they need separate
+  runs.
+- **Names centred on the name spot**, across and up-down.
+- **See every name with the logo.** Name ◀ ▶ (or the arrow keys) steps through
+  all names, crossing drops. Green dashed lines show the width limit and turn red
+  when the name shown is wider. **Overlay** shows every name of the drop at once,
+  each with its own box, so you can check they share one middle.
+- **One export for everything.** "Export all runs and drops…" writes every run's
+  machine files, an operator sheet per drop and one run sheet, which starts with
+  a plain summary: how many names, runs, heads and drops, and which long names
+  need their own run.
+- CLI: `stitchforge drops … --group Garment --run-heads Light=4 --long separate`.
+
+## v0.23: EMB importer, step 1
+
+- `stitchforge inspect design.emb` opens the EMB's container (the public
+  Microsoft compound-file format) and lists its streams, their size and
+  whether they look compressed, plus the standard summary properties.
+- The Design library shows an EMB's own preview picture when the file stores
+  one in a standard image format.
+- Reading the stitches and objects inside an EMB follows the clean-room plan
+  in `docs/emb-clean-room.md` and needs sample files whose owner agrees.
+
+## v0.22
+
+- **Running stitch when satin can't cover.** Shapes and strokes thinner than
+  the thread can satin (1.0 mm for 40 wt, 0.7 mm for 60 wt, 2.5 mm for 12 wt)
+  now sew as a running stitch down the middle — a triple run when they are
+  still bold — instead of a thin satin that can't cover. The layer shows
+  "Run (too thin for satin)"; set it to Satin to force a column.
+- **Satin width down to 0.02 mm.** The satin width and border width boxes
+  take two decimals and go down to 0.02 mm.
+- **Picking pieces inside a colour.** Click a layer that is already selected
+  (or Alt/Option-click any layer) to pick the one piece under the pointer;
+  the layers list opens to it. Hovering a row in the list outlines it on the
+  canvas, Esc steps back from piece to layer, and right-click a layer (or
+  Select > Same thread as selected) to select every layer in that thread.
+- **3D thread detail: Simple, Medium or Realistic** (View menu). Simple is
+  flat thread colour with a soft round-off, Medium adds shaded strands and
+  sheen, Realistic is the full fibre texture with shadows. The choice is
+  remembered.
+- **`stitchforge compare art.svg pro.pes`** lines StitchForge's translation
+  up against a professionally digitized file and reports coverage, stitch
+  direction, stitches, trims and stops, with an overlay picture. See
+  `docs/comparison-set.md` for the comparison set plan.
+
+## v0.21: the Design library
+
+For shops moving thousands of existing designs across.
+
+- **File > Design library…** (Ctrl/⌘ L): point it at the folder where your
+  designs live. It reads every DST, PES, EXP, JEF, VP3, XXX, U01, TAP and PEC
+  in that folder and all subfolders, and shows them as a searchable grid
+  with previews, size, stitch count and colours. Double-click a design to
+  open it, then "Turn stitches into objects" to edit it.
+- **Fast and incremental:** 10,000 files take a few seconds; Rescan only
+  reads files that are new or changed. The catalogue lives in a
+  `.stitchforge-library` subfolder of that folder.
+- **Also saved there:** `catalogue.html`, a contact sheet you can open in
+  any browser and print, and `catalogue.csv`, a spreadsheet with size,
+  stitches, stops, trims and colours of every design.
+- **EMB files** are listed and matched with a stitch copy that has the same
+  name in the same folder. Double-click opens the copy.
+  - "EMB without a stitch copy" shows the ones still to export. Wilcom's
+    Design Explorer can batch-convert a whole folder; export PES to keep the
+    thread colours.
+  - StitchForge does not read EMB itself yet; see docs/emb-clean-room.md.
+- Command line: `stitchforge library <folder>` does the same scan and writes
+  the contact sheet and spreadsheet.
+
 ## What's new in v0.20
 
+- **Madeira thread libraries built in:** 10 lines, 1,667 colours (Classic
+  Rayon, Polyneon, Frosted Matt, Fire Fighter, Sensa Green, Burmilana,
+  BurmilanaCo, Supertwist, FS Metallic, CR Metallic). Screen colours are
+  approximate; see thread-libraries/README.md.
 - **Several thread libraries at once.** In the Threads panel, tick every
   library you stock (for example Madeira Polyneon and Classic Rayon).
   Colours are matched from all ticked libraries, the thread picker groups
@@ -494,4 +596,4 @@ Options: `--profile flat|cap|both`, `--fabric pique|tshirt|fleece|twill|cap|towe
 - Tracing: gradients and photos with shading (now: flat colours only),
   reading text in a picture and offering it as editable lettering.
 - Desktop UI (Tauri), MCP server for AI agents, job/production database.
-- More brand thread charts (Madeira is available as a separate pack).
+- More brand thread charts (Madeira is built in; see thread-libraries/).
